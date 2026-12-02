@@ -22,7 +22,9 @@
     logs: {}, logLoading: {},
     an: freshAnalyzer(null),
     betsFilter: 'all', betLive: {}, betsUpdatedAt: null, updating: false,
-    season: null, seasonLoading: false, seasonProgress: { d: 0, t: 0 }, seasonErr: null, calendar: null
+    season: null, seasonLoading: false, seasonProgress: { d: 0, t: 0 }, seasonErr: null, calendar: null,
+    scan: { loading: false, err: null, at: null, result: null, step: '' },
+    recent: {}, recentLoading: {}, shadowAt: null, settlingShadow: false
   };
 
   function freshAnalyzer(gameId) {
@@ -39,6 +41,7 @@
     spread: I('<path d="M12 4v9M7.5 8.5h9M7 18.5h10"/>'),
     total: I('<path d="M17 5H7l5.5 7L7 19h10"/>'),
     prop: I('<circle cx="12" cy="7.5" r="3.5"/><path d="M5 20a7 7 0 0 1 14 0"/>'),
+    teamtotal: I('<path d="M4 19V9M9.5 19V5M15 19v-7M20.5 19V8"/><path d="M3 19h18"/>'),
     refresh: I('<path d="M20 11a8 8 0 1 0-2.3 5.7M20 5v6h-6"/>'),
     left: I('<path d="M15 5l-7 7 7 7"/>'),
     right: I('<path d="M9 5l7 7-7 7"/>'),
@@ -119,15 +122,72 @@
     S.loadingSlate = false;
     scheduleRender();
     if (S.slate) loadSummaries(S.slate.games, force);
-    ensureSeason();
+    ensureSeason().then(() => { if (!S.scan.result || force) runScan(force); });
   }
 
-  async function ensureSeason() {
-    if (S.season || S.seasonLoading || !S.calendar || !S.todayKey) return;
+  /* ------------------------------------------------------------------
+     Top Picks scan: the next games to tip off, team markets only.
+     Scans the current US day; if it has fewer than 4 picks (or every game
+     already started), also scans the next day.
+     ------------------------------------------------------------------ */
+  const MIN_PICKS = 4;
+  async function runScan(force) {
+    if (S.scan.loading || !S.todayKey) return;
+    S.scan.loading = true; S.scan.err = null;
+    const step = (t) => { S.scan.step = t; if (route().name === 'slate') scheduleRender(); };
+    try {
+      step('Loading team ratings…');
+      await ensureStandings(force);
+      await ensureSeason();
+      if (!S.standings) throw new Error(S.standingsErr || 'Team ratings unavailable');
+      if (!S.season) throw new Error(S.seasonErr || 'Season data unavailable');
+      const keys = [S.todayKey, API.shiftKey(S.todayKey, 1)];
+      let candidates = [], days = [], prevGames = null, prevKey = null;
+      const angles = [];
+      for (let d = 0; d < keys.length; d++) {
+        const k = keys[d];
+        if (d > 0) {
+          const soFar = Sig.topPicks(candidates.slice(), MIN_PICKS).picks.length;
+          if (soFar >= MIN_PICKS && candidates.length) break;
+        }
+        step(`Scanning ${API.keyToLabel(k)} games…`);
+        const sb = await API.scoreboard(k, { force });
+        sb.games.forEach((g) => { S.games[g.id] = g; });
+        if (prevGames) Sig.addSchedule(S.season, prevGames, prevKey);
+        prevGames = sb.games; prevKey = k;
+        const pre = sb.games.filter((g) => g.state === 'pre' && g.odds);
+        await ensureB2B(k);
+        step(`Reading injury reports for ${pre.length} game${pre.length === 1 ? '' : 's'}…`);
+        await API.pool(pre, 3, (g) => loadSummary(g.id, force));
+        step('Checking who has been playing (recent box scores)…');
+        await API.pool(pre, 2, (g) => ensureRecentFor(g));
+        const items = pre.map((g) => ({ game: g, ctx: ctxFor(g.id), ctxLow: ctxFor(g.id, Sig.CONST.LOW_WEIGHT), summary: S.summaries[g.id] || null }));
+        const bd = Sig.board(items, S.season);
+        bd.all.forEach((x) => { x.dayKey = k; });
+        candidates = candidates.concat(bd.all);
+        Sig.teamTotalAngles(items, S.season, 6).forEach((x) => { x.dayKey = k; angles.push(x); });
+        days.push({ key: k, games: sb.games.length, pre: pre.length, noOdds: sb.games.filter((g) => g.state === 'pre' && !g.odds).length });
+      }
+      const tp = Sig.topPicks(candidates, MIN_PICKS);
+      const tt = angles.sort((x, y) => x.tier.rank - y.tier.rank || y.score - x.score).slice(0, 3);
+      S.scan.result = Object.assign(tp, { days, angles: tt });
+      S.scan.at = Date.now();
+      S.scan.logged = logScan(tp.picks, tt);
+    } catch (e) { S.scan.err = e.message; }
+    S.scan.loading = false; S.scan.step = '';
+    scheduleRender();
+  }
+
+  function ensureSeason() {
+    if (S.season || !S.calendar || !S.todayKey) return Promise.resolve();
+    if (!S.seasonPromise) S.seasonPromise = buildSeasonNow().finally(() => { if (!S.season) S.seasonPromise = null; });
+    return S.seasonPromise;
+  }
+  async function buildSeasonNow() {
     S.seasonLoading = true; S.seasonErr = null;
     let lastPaint = 0;
     try {
-      const res = await API.seasonResults(S.calendar, S.todayKey, (d, t) => {
+      const res = await API.seasonResults(S.calendar, API.shiftKey(S.todayKey, 1), (d, t) => {
         S.seasonProgress = { d, t };
         if (Date.now() - lastPaint > 700 && route().name === 'slate') { lastPaint = Date.now(); scheduleRender(); }
       });
@@ -153,16 +213,20 @@
     } catch (e) { /* rest data optional */ }
   }
 
-  async function loadSummary(id, force) {
-    if (S.sumLoading[id]) return;
+  function loadSummary(id, force) {
+    S.sumPromise = S.sumPromise || {};
+    if (S.sumLoading[id] && S.sumPromise[id]) return S.sumPromise[id];
     S.sumLoading[id] = true;
-    try {
-      const g = S.games[id];
-      S.summaries[id] = await API.summary(id, { force, live: g && g.state === 'in' });
-      delete S.sumErr[id];
-    } catch (e) { S.sumErr[id] = e.message; }
-    S.sumLoading[id] = false;
-    scheduleRender();
+    S.sumPromise[id] = (async () => {
+      try {
+        const g = S.games[id];
+        S.summaries[id] = await API.summary(id, { force, live: g && g.state === 'in' });
+        delete S.sumErr[id];
+      } catch (e) { S.sumErr[id] = e.message; }
+      S.sumLoading[id] = false;
+      scheduleRender();
+    })();
+    return S.sumPromise[id];
   }
   function loadSummaries(games, force) {
     API.pool(games, 3, (g) => loadSummary(g.id, force));
@@ -201,10 +265,44 @@
     scheduleRender();
   }
 
-  function ctxFor(id) {
+  function ctxFor(id, weight) {
     const g = S.games[id];
     if (!g || !S.standings) return null;
-    return Model.teamContext(g, S.standings, S.summaries[id] || null, S.b2bByDate[gameDateKey(g)] || new Set(), Store.effectiveWeight(S.settings));
+    return Model.teamContext(g, S.standings, S.summaries[id] || null, S.b2bByDate[gameDateKey(g)] || new Set(),
+      weight === undefined ? Store.effectiveWeight(S.settings) : weight, S.recent);
+  }
+
+  /* ---------- Recent box scores: who has actually been playing ---------- */
+  const RECENT_N = 5;
+  async function ensureRecent(teamId, summary) {
+    if (S.recent[teamId] || S.recentLoading[teamId]) return S.recentLoading[teamId] || null;
+    const evs = ((summary && summary.lastFive[teamId]) || []).slice().sort((a, b) => new Date(b.date) - new Date(a.date)).slice(0, RECENT_N);
+    if (!evs.length) return null;
+    S.recentLoading[teamId] = (async () => {
+      const sums = await API.pool(evs, 2, (ev) => API.summary(ev.id));
+      const players = {};
+      let games = 0;
+      sums.forEach((sm) => {
+        if (!sm || !sm.box) return;
+        const inTeam = Object.entries(sm.box).filter(([, b]) => b.teamId === String(teamId));
+        if (!inTeam.length) return;
+        games++;
+        inTeam.forEach(([id, b]) => {
+          const pl = players[id] || (players[id] = { name: b.name, gp: 0, min: 0, pts: 0 });
+          if (!b.dnp && b.min > 0) { pl.gp++; pl.min += b.min; pl.pts += b.pts; }
+        });
+      });
+      Object.values(players).forEach((pl) => { if (pl.gp) { pl.min /= pl.gp; pl.pts /= pl.gp; } });
+      if (games) S.recent[teamId] = { games, players };
+      delete S.recentLoading[teamId];
+      scheduleRender();
+    })();
+    return S.recentLoading[teamId];
+  }
+  function ensureRecentFor(g) {
+    const sum = S.summaries[g.id];
+    if (!sum) return Promise.resolve();
+    return Promise.all([ensureRecent(g.home.id, sum), ensureRecent(g.away.id, sum)]);
   }
 
   /* ------------------------------------------------------------------
@@ -272,15 +370,15 @@
       </div>
       ${banners}
       <div class="status-line">
-        ${games.length ? `<span><b>${games.length}</b> games</span><span class="sep"></span><span><b class="c-good">${valueCount}</b> market misread${valueCount === 1 ? '' : 's'}</span><span class="sep"></span>` : ''}
+        ${games.length ? `<span><b>${games.length}</b> games</span><span class="sep"></span><span><b class="c-good">${valueCount}</b> with a pick</span><span class="sep"></span>` : ''}
         <span>Updated ${meta.fetchedAt ? `<span data-ago="${meta.fetchedAt}">${UI.ago(meta.fetchedAt)}</span>` : '—'}</span>
         ${hasLive() ? '<span class="sep"></span><span class="c-live">Auto-refreshing live scores</span>' : ''}
       </div>
-      ${misreadsHTML(board)}
+      ${topPicksHTML()}
       ${S.loadingSlate && !S.slate ? slateSkeleton() : ''}
       ${!S.loadingSlate && S.slate && !games.length ? `<div class="empty"><h3>No NBA games on this date</h3><p>Try the next day.</p><button class="btn" data-act="date-next">Next day ${ICON.right}</button></div>` : ''}
       <div class="grid-games">${cards}</div>
-      <p class="fine">How to read a card: <b>Market</b> is the sportsbook line. <b>Ours</b> is the model's fair line. A card only shows a pick when it's a <b>Market Misread</b> (value at the price <i>and</i> ${Sig.CONST.MIN_AGREE}+ signals agree). Otherwise it shows the closest candidate and its signals, with no verdict. Your book's prices may differ, so enter your own odds in the Analyzer.</p>
+      <p class="fine">How to read a card: <b>Market</b> is the sportsbook line. <b>Ours</b> is the model's fair line. A card shows the game's Top Pick (with its rank and tier), or "No pick" with the closest candidate's signals. Your book's prices may differ, so enter your own odds in the Analyzer.</p>
     </section>`;
   }
 
@@ -309,51 +407,191 @@
     return Sig.board(pre.map((g) => ({ game: g, ctx: ctxFor(g.id), summary: S.summaries[g.id] || null })), S.season);
   }
 
-  function misreadsHTML(board) {
-    if (!S.slate || !S.slate.games.length) return '';
-    const pre = S.slate.games.filter((g) => g.state === 'pre');
-    if (!pre.length) return '';
-    const head = (right) => `<div class="mr-head"><div><h2><span class="mr-ic">◎</span>Market Misreads</h2>
-      <small>Bets where the price has value <b>and</b> at least ${Sig.CONST.MIN_AGREE} independent signals agree. Everything else is noise.</small></div>${right || ''}</div>`;
-    if (!S.season) {
-      if (S.seasonErr) return `<section class="panel misreads">${head()}${UI.banner('warn', `Season data unavailable: ${esc(S.seasonErr)}`, '<button class="btn" data-act="season-retry">Retry</button>')}</section>`;
-      const pr = S.seasonProgress, pct = pr.t ? (pr.d / pr.t) * 100 : 3;
-      return `<section class="panel misreads">${head()}<div class="mr-load"><span>Building the season database… ${pr.d}/${pr.t || '?'} days</span>
-        <div class="pbar"><i style="width:${pct.toFixed(0)}%"></i></div><small>First time only (about 20–40 seconds). After this, past days are cached and it's instant.</small></div></section>`;
-    }
-    if (!S.standings) return '';
-    const waiting = pre.filter((g) => !S.summaries[g.id] && !S.sumErr[g.id]).length;
-    const bd = board || computeBoard();
-    if (!bd) return '';
-    const right = `<div class="mr-meta"><b>${bd.picks.length}</b><small>of ${bd.scanned} bets qualify</small></div>`;
+  /* ------------------------------------------------------------------
+     Pick tracker: log every Top Pick and team-total angle, settle later
+     ------------------------------------------------------------------ */
+  function snapOf(x, rank) {
+    const ctx = ctxFor(x.game.id);
+    const sig = {};
+    x.signals.forEach((z) => { sig[z.key] = z.state; });
+    return {
+      label: x.label, line: x.line === undefined ? null : x.line, dec: x.dec, tier: x.tier.key, rank: rank || null,
+      edge: x.edge, edgeLow: x.edgeLow === undefined ? null : x.edgeLow, robust: !!x.robust, pCond: x.pCond, breakEven: x.breakEven,
+      yes: x.tally.yes, against: x.tally.against, applicable: x.tally.applicable, sig, story: x.story,
+      hold: x.hold === undefined ? null : x.hold, news: !!x.newsBlock, bpiGap: x.bpiGap === undefined || x.bpiGap === null ? null : +x.bpiGap.toFixed(3), implied: x.implied === undefined ? null : x.implied,
+      model: ctx ? { margin: +ctx.final.margin.toFixed(2), total: +ctx.final.total.toFixed(2), home: +ctx.teamPts.home.toFixed(2), away: +ctx.teamPts.away.toFixed(2), homeProb: +ctx.final.homeProb.toFixed(4) } : null,
+      market: ctx ? { margin: ctx.market.margin, total: ctx.market.total, homeProb: ctx.market.homeProb } : null,
+      injAdj: ctx ? ctx.factors.filter((f) => f.key === 'inj').map((f) => ({ team: f.label, impact: +f.impact.toFixed(2) })) : [],
+      at: new Date().toISOString()
+    };
+  }
+  function logScan(picks, angles) {
+    const entry = (x, source, rank) => ({ eventId: x.game.id, startTime: x.game.date, dayKey: x.dayKey,
+      home: { id: x.game.home.id, abbr: x.game.home.abbr }, away: { id: x.game.away.id, abbr: x.game.away.abbr },
+      market: x.market, team: x.team || null, side: x.side, source, estimated: !!x.estimated, snap: snapOf(x, rank) });
+    try {
+      return Store.logPicks(picks.map((x, i) => entry(x, 'top', i + 1)).concat(angles.map((x) => entry(x, 'angle', null))));
+    } catch (e) { console.error(e); return 0; }
+  }
 
-    const card = (x) => {
-      const g = x.game;
-      return `<article class="mr-card">
-        <div class="mr-top">${UI.badge(x.verdict, true)}<span class="mr-story">${esc(x.story)}</span><span class="edge c-${x.verdict.tone}">${UI.signedPct(x.edge)}</span></div>
+  async function settleShadow(force) {
+    if (S.settlingShadow) return 0;
+    const list = Store.shadow();
+    const cutoff = Date.now() - 2.5 * 3600000;
+    const due = list.filter((e) => e.status === 'pending' && new Date(e.startTime).getTime() < cutoff);
+    if (!due.length) return 0;
+    S.settlingShadow = true;
+    const ids = [...new Set(due.map((e) => e.eventId))];
+    let n = 0;
+    await API.pool(ids, 3, async (id) => {
+      try {
+        const sum = await API.summary(id, { force: true });
+        S.summaries[id] = sum;
+        due.filter((e) => e.eventId === id).forEach((e) => { if (Store.settleShadow(e, sum, Sig.closeFromOdds, Sig.clv)) n++; });
+      } catch (err) { /* try again later */ }
+    });
+    Store.saveShadow(list);
+    S.settlingShadow = false;
+    S.shadowAt = Date.now();
+    if (n && route().name === 'bets') scheduleRender();
+    return n;
+  }
+
+  /* ---------- Exports for review ---------- */
+  const phTime = (iso) => { try { return new Date(iso).toLocaleString('en-PH', { timeZone: 'Asia/Manila', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }); } catch (e) { return iso; } };
+  function reviewSummary(sh) {
+    const st = (f) => Store.shadowStats(sh, f);
+    return {
+      all: st(), top: st((e) => e.source === 'top'), angles: st((e) => e.source === 'angle'),
+      byTier: { misread: st((e) => e.source === 'top' && e.first.tier === 'misread'), lean: st((e) => e.source === 'top' && e.first.tier === 'lean'), best: st((e) => e.source === 'top' && e.first.tier === 'best') },
+      byMarket: { winner: st((e) => e.market === 'winner'), spread: st((e) => e.market === 'spread'), total: st((e) => e.market === 'total'), teamtotal: st((e) => e.market === 'teamtotal') },
+      robust: st((e) => e.source === 'top' && e.first.robust), fragile: st((e) => e.source === 'top' && !e.first.robust)
+    };
+  }
+  function reviewJSON() {
+    const sh = Store.shadow();
+    const s = S.settings;
+    return JSON.stringify({
+      app: 'CourtEdge', kind: 'review', version: 4, exportedAt: new Date().toISOString(),
+      period: sh.length ? { from: sh.reduce((m, e) => (e.firstSeenAt < m ? e.firstSeenAt : m), sh[0].firstSeenAt), to: new Date().toISOString() } : null,
+      settings: { bankroll: s.bankroll, oddsFormat: s.oddsFormat, modelTrust: Store.effectiveWeight(s), kelly: s.kellyFraction, maxStakePct: s.maxStakePct },
+      thresholds: Sig.CONST, model: Model.CONST,
+      summary: reviewSummary(sh), shadow: sh, bets: Store.bets()
+    }, null, 2);
+  }
+  function reviewCSV() {
+    const cols = ['tip_off_ph', 'first_seen_ph', 'game', 'source', 'market', 'pick', 'estimated_line', 'tier_first', 'rank_first', 'line_first', 'odds_first',
+      'edge_first', 'edge_at_30pct_trust', 'robust', 'model_prob', 'break_even', 'signals_for', 'signals_against', 'signals_applicable', 'story', 'hold', 'model_vs_bpi_gap',
+      'line_last', 'odds_last', 'tier_last', 'times_seen', 'status', 'final_score', 'result_value', 'close_line', 'close_odds', 'clv', 'units_result'];
+    const q = (v) => { if (v === null || v === undefined) return ''; const t = String(v); return /[",\n]/.test(t) ? '"' + t.replace(/"/g, '""') + '"' : t; };
+    const pct = (x) => (x === null || x === undefined || !isFinite(x) ? '' : (x * 100).toFixed(2));
+    const rows = Store.shadow().map((e) => {
+      const f = e.first, l = e.last || f, u = Store.TIER_UNITS[f.tier] || 0.25;
+      const ures = e.status === 'won' ? u * (f.dec - 1) : e.status === 'lost' ? -u : e.status === 'pending' ? '' : 0;
+      return [phTime(e.startTime), phTime(e.firstSeenAt), `${e.home.abbr} vs ${e.away.abbr}`, e.source, e.market, f.label, e.estimated ? 'yes' : 'no',
+        f.tier, f.rank, f.line, f.dec && f.dec.toFixed(3), pct(f.edge), pct(f.edgeLow), f.robust ? 'yes' : 'no', pct(f.pCond), pct(f.breakEven),
+        f.yes, f.against, f.applicable, f.story, pct(f.hold), pct(f.bpiGap), l.line, l.dec && l.dec.toFixed(3), l.tier, e.seen, e.status,
+        e.final ? `${e.home.abbr} ${e.final.home} - ${e.final.away} ${e.away.abbr}` : '', e.final ? e.final.value : '',
+        e.close ? (e.close.line === null || e.close.line === undefined ? '' : (+e.close.line).toFixed(1)) : '', e.close ? e.close.dec.toFixed(3) : '',
+        e.clv ? pct(e.clv.ev) : '', ures === '' ? '' : (+ures).toFixed(3)].map(q).join(',');
+    });
+    return '\ufeff' + cols.join(',') + '\n' + rows.join('\n') + '\n';
+  }
+  async function saveFile(name, text, mime) {
+    if (window.showSaveFilePicker) {
+      try {
+        const h = await window.showSaveFilePicker({ suggestedName: name, id: 'courtedge-export', startIn: 'documents',
+          types: [{ description: mime === 'text/csv' ? 'CSV file' : 'JSON file', accept: { [mime]: [mime === 'text/csv' ? '.csv' : '.json'] } }] });
+        const w = await h.createWritable(); await w.write(text); await w.close();
+        UI.toast(`Saved ${esc(name)}`, 'good');
+        return;
+      } catch (e) { if (e && e.name === 'AbortError') return; /* fall back to a normal download */ }
+    }
+    const blob = new Blob([text], { type: mime + ';charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = name;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    UI.toast(`Downloaded ${esc(name)}. Move it to Coding\\NBA\\exports`, 'good');
+  }
+
+  /* ------------------------------------------------------------------
+     Top Picks panel (team markets only)
+     ------------------------------------------------------------------ */
+  function bpiWarn(g, gap) {
+    return `<div class="warn">${ICON.warn}<span>Our model and ESPN BPI disagree by ${Math.round(gap * 100)} points on ${esc(g.home.abbr)}'s win chance. BPI accounts for injuries and lineups, so the model may be missing something here. Check the injury news before betting.</span></div>`;
+  }
+  function robustChip(x) {
+    if (x.edgeLow === null || x.edgeLow === undefined) return '';
+    return x.robust
+      ? `<div class="robust ok" title="Edge recomputed with the model trusted only ${Math.round(Sig.CONST.LOW_WEIGHT * 100)}%">✓ Holds at ${Math.round(Sig.CONST.LOW_WEIGHT * 100)}% model trust (${UI.signedPct(x.edgeLow)})</div>`
+      : `<div class="robust" title="Edge recomputed with the model trusted only ${Math.round(Sig.CONST.LOW_WEIGHT * 100)}%">Fragile: ${UI.signedPct(x.edgeLow)} at ${Math.round(Sig.CONST.LOW_WEIGHT * 100)}% model trust</div>`;
+  }
+  function tierBadge(t, sm) { return `<span class="badge tone-${t.tone}${sm === false ? '' : ' sm'}"><i aria-hidden="true">${t.icon}</i>${esc(t.label)}</span>`; }
+  const unitAmt = () => Math.max(10, Math.round((S.settings.bankroll * 0.01) / 10) * 10);
+
+  function topPicksHTML() {
+    const sc = S.scan;
+    const head = (right) => `<div class="mr-head"><div><h2><span class="mr-ic">◎</span>Top Picks</h2>
+      <small>The ${MIN_PICKS} best team bets (winner, spread, total) on the next games to tip off, ranked. Player props are left out on purpose.</small></div>${right || ''}</div>`;
+    if (!sc.result) {
+      if (sc.err && !sc.loading) return `<section class="panel misreads">${head()}${UI.banner('warn', `Scan failed: ${esc(sc.err)}`, '<button class="btn" data-act="scan">Try again</button>')}</section>`;
+      if (!S.season && !S.seasonErr) {
+        const pr = S.seasonProgress, pct = pr.t ? (pr.d / pr.t) * 100 : 3;
+        return `<section class="panel misreads">${head()}<div class="mr-load"><span>Building the season database… ${pr.d}/${pr.t || '?'} days</span>
+          <div class="pbar"><i style="width:${pct.toFixed(0)}%"></i></div><small>First time only (about 20–40 seconds). After this, past days are cached.</small></div></section>`;
+      }
+      if (S.seasonErr) return `<section class="panel misreads">${head()}${UI.banner('warn', `Season data unavailable: ${esc(S.seasonErr)}`, '<button class="btn" data-act="season-retry">Retry</button>')}</section>`;
+      return `<section class="panel misreads">${head()}<div class="mr-load">${UI.spinner(sc.step || 'Scanning games…')}</div></section>`;
+    }
+    const r = sc.result, c = r.counts;
+    const right = `<div class="tp-meta">
+      <div class="tp-counts">${c.misread ? `<span class="c-good">◎ ${c.misread} Misread</span>` : ''}${c.lean ? `<span class="c-lean">▲ ${c.lean} Lean</span>` : ''}${c.best ? `<span class="c-neutral">○ ${c.best} Best available</span>` : ''}</div>
+      <small>${r.scanned} bets scanned · ${r.days.map((d) => `${API.keyToLabel(d.key)} (${d.pre} game${d.pre === 1 ? '' : 's'})`).join(' + ')} · <span data-ago="${sc.at}">${UI.ago(sc.at)}</span></small>
+      <button class="btn sm" data-act="scan" ${sc.loading ? 'disabled' : ''}>${ICON.refresh}<span>${sc.loading ? esc(sc.step || 'Scanning…') : 'Scan again'}</span></button></div>`;
+    if (!r.picks.length) {
+      const noOdds = r.days.reduce((n, d) => n + d.noOdds, 0);
+      return `<section class="panel misreads">${head(right)}<div class="mr-empty">${UI.badge(M.VERDICTS.pass)}<div><b>Nothing to scan yet.</b><small>${noOdds ? `${noOdds} upcoming game${noOdds > 1 ? 's have' : ' has'} no sportsbook line yet. Lines usually post the day before.` : 'No upcoming games with lines.'}</small></div></div></section>`;
+    }
+    const u = unitAmt();
+    const card = (x, i) => {
+      const g = x.game, t = x.tier;
+      const other = x.dayKey !== S.todayKey;
+      const units = t.units, amt = Math.round((u * units) / 10) * 10;
+      let flag = x.newsBlock ? `<div class="warn">${ICON.warn}<span>${esc(x.news.join(' · '))}. Check the news first.</span></div>`
+        : x.edge >= Sig.CONST.MAX_EDGE ? `<div class="warn">${ICON.warn}<span>Edge above 10% is rare. The model has probably missed news. Verify first.</span></div>` : '';
+      if (x.bpiGap >= Sig.CONST.BPI_CONFLICT) flag += bpiWarn(x.game, x.bpiGap);
+      return `<article class="mr-card tp-${t.key}">
+        <div class="mr-top"><span class="tp-rank">#${i + 1}</span>${tierBadge(t)}<span class="mr-story">${esc(x.story)}</span><span class="edge c-${x.edge >= 0 ? (t.key === 'best' ? 'neutral' : t.tone) : 'bad'}">${UI.signedPct(x.edge)}</span></div>
         <h3>${esc(x.label)} <small>@ ${oddsTxt(x.dec)}</small></h3>
-        <div class="mr-match">${UI.logo(g.home, 20)}<b>${esc(g.home.abbr)}</b><span class="vs">vs</span><b>${esc(g.away.abbr)}</b>${UI.logo(g.away, 20)}<span class="c-muted">· ${UI.timeLocal(g.date)}</span></div>
+        <div class="mr-match">${UI.logo(g.home, 20)}<b>${esc(g.home.abbr)}</b><span class="vs">vs</span><b>${esc(g.away.abbr)}</b>${UI.logo(g.away, 20)}<span class="c-muted">· ${other ? UI.dayLocal(g.date) + ' ' : ''}${UI.timeLocal(g.date)}</span></div>
         <div class="mr-row">${sigDots(x.signals)}<span class="c-muted">Model ${UI.pct(x.pCond)} vs need ${UI.pct(x.breakEven)}</span>${holdChip(x.hold, 'Hold')}</div>
-        ${sigList(x.signals)}
-        ${x.news.length ? `<div class="warn">${ICON.warn}<span>${esc(x.news.join(' · '))}. Check the news before betting.</span></div>` : ''}
+        ${robustChip(x)}
+        <div class="tp-size tp-size-${t.key}"><span>Stake guide</span><b>${t.key === 'best' ? `${UI.money(amt, cur())} max, or skip` : `${esc(t.size)} · ${UI.money(amt, cur())}`}</b><small>${esc(t.note)}</small></div>
+        ${flag}
+        <details class="tp-sig"><summary>Why this pick</summary>${sigList(x.signals)}</details>
         <footer><button class="btn ghost sm" data-act="go-game" data-id="${g.id}">Deep Dive</button>
         <button class="btn primary sm" data-act="analyze-pick" data-id="${g.id}" data-market="${x.market}" data-side="${x.side}" data-line="${x.line === null ? '' : x.line}">Analyze</button></footer>
       </article>`;
     };
-    const nearRow = (x) => `<li><span class="nr-l">${UI.logo(x.game.home, 18)}<b>${esc(x.label)}</b><small>${esc(x.game.home.abbr)} vs ${esc(x.game.away.abbr)}</small></span>
-      ${sigDots(x.signals)}<span class="nr-w">${esc(Sig.whyNot(x))}</span>
-      <button class="btn ghost sm" data-act="go-game" data-id="${x.game.id}">View</button></li>`;
-
-    let body;
-    if (bd.picks.length) {
-      body = `<div class="mr-grid">${bd.picks.map(card).join('')}</div>` +
-        (bd.near.length ? `<details class="mr-near"><summary>Almost made it (${bd.near.length})</summary><ul class="near">${bd.near.map(nearRow).join('')}</ul></details>` : '');
-    } else {
-      body = `<div class="mr-empty">${UI.badge(M.VERDICTS.pass)}<div><b>No market misreads today.</b><small>The board stays empty unless price and signals line up. A quiet day means the market is pricing these games well, and sitting out is the edge.</small></div></div>` +
-        (bd.near.length ? `<h5>Closest candidates</h5><ul class="near">${bd.near.map(nearRow).join('')}</ul>` : '');
-    }
-    const foot = `<p class="fine">Signals: schedule-adjusted rating (SRS) · record vs scoring (luck) · schedule spot (rest, back-to-backs, road trips) · line movement since open · ESPN BPI. Totals use adjusted scoring, recent game totals and line movement. Based on ${S.season.games} games this season.${waiting ? ` Loading ${waiting} game report${waiting > 1 ? 's' : ''}…` : ''}</p>`;
-    return `<section class="panel misreads">${head(right)}${body}${foot}</section>`;
+    const note = c.best ? `<div class="tp-note">${ICON.warn}<span><b>${c.best} of these ${c.best === 1 ? 'is' : 'are'} "Best available"</b>, which means a small or no edge without signal support. ${c.misread + c.lean ? '' : 'The slate has nothing strong today. '}They are here because you asked for at least ${MIN_PICKS}. Keep them small, or skip them. My Bets tracks each tier separately so you can see if they're worth it.</span></div>` : '';
+    const angleRow = (x) => {
+      const g = x.game, T = x.team === 'away' ? g.away : g.home;
+      return `<li>${tierBadge(x.tier)}
+        <span class="nr-l">${UI.logo(T, 18)}<b>${esc(x.label.replace(' (team total)', ''))}</b><small>${esc(g.home.abbr)} vs ${esc(g.away.abbr)} · ${x.dayKey !== S.todayKey ? UI.dayLocal(g.date) + ' ' : ''}${UI.timeLocal(g.date)}</small></span>
+        <span class="tt-num"><small>Model</small><b>${x.proj.toFixed(1)}</b></span><span class="tt-num"><small>Implied</small><b>${x.implied.toFixed(1)}</b></span>
+        ${sigDots(x.signals)}<span class="edge c-${x.tier.tone}">${UI.signedPct(x.edge)}<small> at 1.91</small></span>
+        <button class="btn sm" data-act="analyze-tt" data-id="${g.id}" data-team="${x.team}" data-side="${x.side}" data-line="${x.line}">Analyze</button></li>`;
+    };
+    const anglesHTML = r.angles && r.angles.length ? `<div class="tt-angles"><h4>Team total angles <small>estimated lines · confirm the line and price at your book</small></h4>
+      <ul class="near tt">${r.angles.map(angleRow).join('')}</ul>
+      <p class="fine">ESPN doesn't carry team-total odds, so these lines are worked out from the spread and total (nearest .5) at an assumed 1.91. If your book's line is better for you, the edge is bigger; if worse, re-check it in the Analyzer before betting.</p></div>`
+      : `<div class="tt-angles"><h4>Team total angles</h4><p class="c-muted">None today: no team total has a price edge with signal support. You can still check any team in Deep Dive → Fair lines.</p></div>`;
+    const logged = Store.shadow().length;
+    return `<section class="panel misreads tp">${head(right)}${note}<div class="mr-grid">${r.picks.map(card).join('')}</div>${anglesHTML}
+      <p class="fine tp-log">${ICON.save}<span>Every pick on this panel is logged to the <a href="#/bets">Pick tracker</a> (${logged} so far), bet or not, and graded after the game. Export it from My Bets in a week for review.</span></p>
+      <p class="fine">Tiers: <b class="c-good">◎ Misread</b> price edge + ${Sig.CONST.MIN_AGREE}+ signals agree · <b class="c-lean">▲ Lean</b> price edge ≥ ${(Sig.CONST.MIN_EDGE * 100).toFixed(1)}% with more signals for than against · <b>○ Best available</b> the least-bad remaining bet. 1 unit = 1% of your bankroll (${UI.money(u, cur())}). At most one side and one total per game.</p></section>`;
   }
 
   function slateSkeleton() {
@@ -364,9 +602,17 @@
     const ctx = S.standings ? ctxFor(g.id) : null;
     const o = g.odds;
     const summaryReady = !!S.summaries[g.id] || !!S.sumErr[g.id];
-    const entry = board && board.byGame[g.id];
-    const pick = entry ? entry.pick : null, closest = entry ? entry.closest : null;
+    // Same tiers as Top Picks: show this game's Top Pick, or its best tiered candidate
+    const tops = S.scan.result ? S.scan.result.picks.filter((x) => x.game.id === g.id) : [];
+    let pick = tops[0] || null, closest = null;
+    if (!pick && board) {
+      const mine = board.all.filter((x) => x.game.id === g.id)
+        .map((x) => Object.assign(x, { tier: Sig.tier(x), score: Sig.score(x) }))
+        .sort((a, b) => a.tier.rank - b.tier.rank || b.score - a.score);
+      if (mine[0] && mine[0].tier.rank <= 1) pick = mine[0]; else closest = mine[0] || null;
+    }
     const value = !!pick;
+    const rank = pick && S.scan.result ? S.scan.result.picks.indexOf(pick) : -1;
 
     // One answer per game: a Misread, or nothing. No separate price-only verdict.
     let bestHTML;
@@ -374,9 +620,9 @@
     else if (!o) bestHTML = '<div class="best muted">No sportsbook line yet. Check Fair Lines in Deep Dive.</div>';
     else if (!S.season && S.seasonErr) bestHTML = '<div class="best muted">Signals unavailable (season data didn\'t load)</div>';
     else if (!ctx || !summaryReady || !S.season) bestHTML = `<div class="best">${UI.skeleton('55%', '22px')}</div>`;
-    else if (pick) bestHTML = `<div class="best">${misreadBadge()}<span><b>${esc(pick.label)}</b> @ ${oddsTxt(pick.dec)}</span>${sigDots(pick.signals)}<span class="edge c-good">${UI.signedPct(pick.edge)}</span></div>`;
-    else if (closest) bestHTML = `<div class="best muted"><span class="nomr">No misread</span><span>Closest: <b class="c-text">${esc(closest.label)}</b></span>${sigDots(closest.signals)}</div>`;
-    else bestHTML = '<div class="best muted"><span class="nomr">No misread</span><span>No price value at DraftKings</span></div>';
+    else if (pick) bestHTML = `<div class="best">${rank >= 0 ? `<span class="tp-rank sm">#${rank + 1}</span>` : ''}${tierBadge(pick.tier)}<span><b>${esc(pick.label)}</b> @ ${oddsTxt(pick.dec)}${tops.length > 1 ? ` <small>+${tops.length - 1} more</small>` : ''}</span>${sigDots(pick.signals)}<span class="edge c-${pick.edge >= 0 && pick.tier.key !== 'best' ? pick.tier.tone : 'neutral'}">${UI.signedPct(pick.edge)}</span></div>`;
+    else if (closest) bestHTML = `<div class="best muted"><span class="nomr">No pick</span><span>Closest: <b class="c-text">${esc(closest.label)}</b></span>${sigDots(closest.signals)}</div>`;
+    else bestHTML = '<div class="best muted"><span class="nomr">No pick</span><span>No price value at DraftKings</span></div>';
 
     const ourSpread = ctx ? `${esc(ctx.final.margin >= 0 ? g.home.abbr : g.away.abbr)} ${fmtLine(-Math.abs(M.roundHalf(ctx.final.margin)))}` : '…';
     const html = `<article class="game-card ${value ? 'has-value' : ''}" style="--home:${esc(g.home.color)};--away:${esc(g.away.color)}">
@@ -421,6 +667,11 @@
     } else if (a.market === 'total') {
       if (!a.lineTouched) a.line = o && o.total.line !== null ? o.total.line : null;
       if (!a.oddsTouched) a.odds = o ? fo(a.side === 'over' ? o.total.overOdds : o.total.underOdds) : '';
+    } else if (a.market === 'teamtotal') {
+      if (a.teamSide !== 'home' && a.teamSide !== 'away') a.teamSide = 'home';
+      const imp = Model.impliedTeamTotals(o);
+      if (!a.lineTouched) a.line = imp ? Sig.nearHalf(imp[a.teamSide]) : null;
+      if (!a.oddsTouched) a.odds = '';
     } else {
       if (!a.oddsTouched) a.odds = '';
       if (!a.lineTouched) a.line = null;
@@ -481,11 +732,17 @@
       if (inj) A.warnings.push(`${inj.name} is listed ${inj.status}. Props are usually voided if he doesn't play, but minutes may be limited if he does.`);
     } else {
       if (a.market !== 'winner' && a.line === null) return Object.assign(A, { state: 'need-line' });
-      A.probs = Model.teamProbs(ctx, { market: a.market, side: a.side, line: a.line });
+      const tb = { market: a.market, side: a.side, line: a.line, team: a.market === 'teamtotal' ? a.teamSide : undefined };
+      A.probs = Model.teamProbs(ctx, tb);
       if (ctx.market.margin === null) A.warnings.push('No sportsbook line to anchor to — this verdict uses the model only and is less reliable.');
-      A.signals = Sig.signals({ market: a.market, side: a.side }, g, ctx, S.season, S.summaries[g.id] || null);
+      A.signals = Sig.signals(tb, g, ctx, S.season, S.summaries[g.id] || null);
       const hd = Sig.gameHolds(g.odds);
-      A.hold = hd ? (a.market === 'winner' ? hd.ml : hd[a.market]) : null;
+      A.hold = hd && a.market !== 'teamtotal' ? (a.market === 'winner' ? hd.ml : hd[a.market]) : null;
+      const bg = Sig.bpiGap(ctx);
+      if (bg >= Sig.CONST.BPI_CONFLICT) A.warnings.unshift(`Our model and ESPN BPI disagree by ${Math.round(bg * 100)} points on ${g.home.abbr}'s win chance. BPI accounts for injuries and lineups, so the model may be missing something. Check the news.`);
+      if (a.market === 'teamtotal') A.warnings.push("ESPN has no team-total odds. The line starts at the spread + total estimate. Enter your book's line and price.");
+      const ctxLow = ctxFor(g.id, Sig.CONST.LOW_WEIGHT);
+      A.probsLow = ctxLow ? Model.teamProbs(ctxLow, tb) : null;
       Sig.bigMoves(g).forEach((t) => A.warnings.push(t + '. Big moves usually mean injury or lineup news the model may not have.'));
       if (ctx.gtd.length) A.warnings.push(`Game-time decisions: ${ctx.gtd.join(', ')}. Re-check close to tip-off.`);
     }
@@ -498,6 +755,7 @@
       const s = S.settings;
       const k = A.ev.kelly * (s.kellyFraction || 0);
       A.suggest = s.kellyFraction > 0 ? Math.round(Math.min(k, s.maxStakePct) * s.bankroll / 10) * 10 : 0;
+      if (A.probsLow) { A.edgeLow = M.evaluate(A.probsLow, odds.dec).edge; A.robust = A.edgeLow >= Sig.CONST.ROBUST_EDGE; }
     }
     if (g.state !== 'pre') A.warnings.unshift(g.state === 'in' ? 'This game is live. The model is pre-game only and does not handle in-game betting.' : 'This game has finished.');
     return A;
@@ -546,7 +804,8 @@
               ${tile('winner', ICON.winner, 'Winner', 'Moneyline')}
               ${tile('spread', ICON.spread, 'Spread', 'Handicap')}
               ${tile('total', ICON.total, 'Total', 'Over / Under')}
-              ${tile('prop', ICON.prop, 'Player', 'PTS · REB · AST · 3PM')}
+              ${tile('teamtotal', ICON.teamtotal, 'Team Total', 'One team')}
+              ${tile('prop', ICON.prop, 'Player', 'Higher risk')}
             </div>
           </div></div>
           <div class="step"><span class="step-n">3</span><div class="step-b"><label>Your pick</label>${pickControls(g)}</div></div>
@@ -577,6 +836,11 @@
 
     if (a.market === 'winner' || a.market === 'spread') return `<div class="picks">${teamBtn('home')}<span class="vs">vs</span>${teamBtn('away')}</div>`;
     if (a.market === 'total') return `<div class="picks">${ouBtn('over')}${ouBtn('under')}</div>`;
+    if (a.market === 'teamtotal') {
+      const seg2 = ['home', 'away'].map((sd) => { const t = sd === 'home' ? g.home : g.away;
+        return `<button class="seg-b ${a.teamSide === sd ? 'on' : ''}" data-act="an-team" data-v="${sd}">${UI.logo(t, 20)} ${esc(t.abbr)}</button>`; }).join('');
+      return `<div class="seg">${seg2}</div><div class="picks">${ouBtn('over')}${ouBtn('under')}</div>`;
+    }
 
     // Player prop
     const ps = propState();
@@ -612,17 +876,21 @@
   function lineOddsControls(g) {
     const a = S.an;
     const lineVal = a.line === null ? '' : (a.market === 'spread' && a.line > 0 ? '+' + a.line : String(a.line));
-    const lineLabel = a.market === 'spread' ? 'Spread line (for your team)' : a.market === 'total' ? 'Total line' : 'Player line';
+    const ttTeam = a.teamSide === 'away' ? g.away : g.home;
+    const imp = a.market === 'teamtotal' ? Model.impliedTeamTotals(g.odds) : null;
+    const lineLabel = a.market === 'spread' ? 'Spread line (for your team)' : a.market === 'total' ? 'Total line'
+      : a.market === 'teamtotal' ? `${esc(ttTeam.abbr)} team total line` : 'Player line';
     const lineCtl = a.market === 'winner' ? '' : `<div class="field"><label for="an-line">${lineLabel}</label>
       <div class="stepper">
         <button class="btn icon" data-act="an-step" data-v="-0.5" aria-label="Lower line">−</button>
         <input id="an-line" type="text" inputmode="decimal" data-in="an-line" value="${esc(lineVal)}" placeholder="${a.market === 'prop' ? 'e.g. 24.5' : ''}" autocomplete="off">
         <button class="btn icon" data-act="an-step" data-v="0.5" aria-label="Raise line">+</button>
-      </div></div>`;
+      </div>${imp ? `<small class="hint">Implied by the spread + total: <b>${imp[a.teamSide].toFixed(1)}</b>. Enter your book's line.</small>` : ''}</div>`;
     return `<div class="lo">${lineCtl}
       <div class="field"><label for="an-odds">Odds (price you'll get paid)</label>
         <input id="an-odds" type="text" inputmode="decimal" data-in="an-odds" value="${esc(a.odds)}" placeholder="e.g. 1.87 or -115" autocomplete="off">
         <small class="hint" id="odds-hint">${oddsHint()}</small>
+        ${a.market === 'teamtotal' && !a.odds ? '<button class="btn ghost sm" data-act="an-std-odds">Use standard 1.91 (−110)</button>' : ''}
       </div>
       ${a.market === 'prop' ? `<div class="field span-all"><label for="an-other">Other side odds <span class="c-muted">(optional)</span></label>
         <input id="an-other" type="text" inputmode="decimal" data-in="an-other" value="${esc(a.other)}" placeholder="${a.side === 'over' ? 'Under' : 'Over'} price, e.g. 1.95" autocomplete="off">
@@ -632,7 +900,7 @@
 
   function oddsHint() {
     const a = S.an;
-    if (!a.odds) return a.market === 'prop' ? 'Type the price from your sportsbook.' : 'Prefilled from DraftKings when available.';
+    if (!a.odds) return a.market === 'prop' || a.market === 'teamtotal' ? 'Type the price from your sportsbook.' : 'Prefilled from DraftKings when available.';
     const p = M.parseOdds(a.odds);
     if (!p) return '<span class="c-bad">Not valid odds. Use decimal (1.87) or American (−115 / +150).</span>';
     const other = p.fmt === 'decimal' ? `American ${M.formatOdds(p.dec, 'american')}` : `Decimal ${p.dec.toFixed(3)}`;
@@ -670,6 +938,7 @@
     if (a.market === 'winner') return `${(a.side === 'home' ? g.home : g.away).abbr} to win`;
     if (a.market === 'spread') return `${(a.side === 'home' ? g.home : g.away).abbr} ${fmtLine(a.line)}`;
     if (a.market === 'total') return `${a.side === 'over' ? 'Over' : 'Under'} ${a.line}`;
+    if (a.market === 'teamtotal') return `${(a.teamSide === 'away' ? g.away : g.home).abbr} ${a.side === 'over' ? 'Over' : 'Under'} ${a.line} (team total)`;
     return '';
   }
 
@@ -694,10 +963,20 @@
     if (A.ev) sentence += ` At ${oddsTxt(A.odds.dec)} you need <b>${UI.pct(A.ev.breakEven)}</b> to break even.`;
     else sentence += ' Enter your odds to get a verdict.';
 
+    // Team markets: the headline badge is the shared tier, so the Analyzer says the same as Top Picks
+    let headBadge = v ? UI.badge(v) : '<span class="badge tone-neutral"><i>?</i>Awaiting odds</span>';
+    let tierNow = null, topIdx = -1;
+    if (!isProp && A.signals && A.ev && v && v.key !== 'check') {
+      tierNow = Sig.tier({ edge: A.ev.edge, tally: Sig.tally(A.signals), newsBlock: Sig.bigMoves(g).length > 0 });
+      topIdx = S.scan.result ? S.scan.result.picks.findIndex((x) => x.game.id === g.id && x.market === a.market && x.side === a.side && (a.market !== 'teamtotal' || x.team === a.teamSide) && (a.market === 'winner' || x.line === a.line)) : -1;
+      if (tierNow.rank <= 1) headBadge = tierBadge(tierNow, false);
+      else if (topIdx >= 0) headBadge = tierBadge(Sig.TIERS.best, false);
+      if (topIdx >= 0) headBadge = `<span class="tp-rank">#${topIdx + 1}</span>` + headBadge;
+    }
     const hero = `<div class="hero">
-      ${UI.gauge(A.ev ? A.ev.edge : null, v)}
+      ${UI.gauge(A.ev ? A.ev.edge : null, tierNow && tierNow.rank <= 1 ? { tone: tierNow.tone } : v)}
       <div class="hero-t">
-        ${v ? UI.badge(v) : '<span class="badge tone-neutral"><i>?</i>Awaiting odds</span>'}
+        <div class="hero-badges">${headBadge}</div>
         <p>${sentence}</p>
       </div>
     </div>`;
@@ -718,11 +997,17 @@
       if (a.market === 'total') {
         const d = ctx.final.total - a.line;
         reason = `Model total <b>${ctx.final.total.toFixed(1)}</b> vs your line ${a.line} (${sgn(d)}, leans ${d >= 0 ? 'Over' : 'Under'}).`;
+      } else if (a.market === 'teamtotal') {
+        const T = a.teamSide === 'away' ? g.away : g.home, mu = ctx.teamPts[a.teamSide], d = mu - a.line;
+        const imp = Model.impliedTeamTotals(g.odds);
+        reason = `Model projects <b>${esc(T.abbr)} to score ${mu.toFixed(1)}</b> vs your line ${a.line} (${sgn(d)}, leans ${d >= 0 ? 'Over' : 'Under'})${imp ? `. The market's spread + total imply ${imp[a.teamSide].toFixed(1)}` : ''}.`;
       } else {
         const t = a.side === 'home' ? g.home : g.away, sign = a.side === 'home' ? 1 : -1;
         const m = ctx.final.margin * sign;
         const top = ctx.factors.slice().sort((x, y) => Math.abs(y.impact) - Math.abs(x.impact))[0];
-        reason = `Model projects <b>${esc(t.abbr)} ${sgn(m)}</b>${a.market === 'spread' ? ` vs your line ${esc(t.abbr)} ${fmtLine(a.line)}` : ''}.` +
+        const by = `<b>${esc(t.abbr)} to ${m >= 0 ? 'win' : 'lose'} by ${Math.abs(m).toFixed(1)}</b>`;
+        const cover = a.market === 'spread' ? (m + a.line > 0 ? `, which covers ${esc(t.abbr)} ${fmtLine(a.line)}` : `, which does not cover ${esc(t.abbr)} ${fmtLine(a.line)}`) : '';
+        reason = `Model projects ${by}${cover}.` +
           (top ? ` Biggest factor: ${esc(top.label)} (${sgn(top.impact * sign)} for ${esc(t.abbr)}).` : '');
       }
     } else {
@@ -734,9 +1019,17 @@
     let confirm = '';
     if (!isProp && A.signals && A.ev) {
       const t = Sig.tally(A.signals);
-      const ok = Sig.qualifies(A.ev.edge, t) && !Sig.bigMoves(g).length;
-      if (ok) confirm = `<div class="confirm ok">${misreadBadge()}<span>Market Misread: ${t.yes}/${t.applicable} signals agree with the price edge.</span></div>`;
-      else if (A.ev.edge >= Sig.CONST.MIN_EDGE) confirm = `<div class="confirm">${sigDots(A.signals)}<span>Price edge only. Not confirmed by signals (${t.yes} agree, need ${Sig.CONST.MIN_AGREE}), so this would not appear on the Slate.</span></div>`;
+      const tr = Sig.tier({ edge: A.ev.edge, tally: t, newsBlock: Sig.bigMoves(g).length > 0 });
+      const u = unitAmt();
+      if (tr.key === 'misread') confirm = `<div class="confirm ok">${sigDots(A.signals)}<span>${t.yes}/${t.applicable} signals agree with the price edge. Stake guide: ${tr.size} (${UI.money(u, cur())}).</span></div>`;
+      else if (tr.key === 'lean') confirm = `<div class="confirm lean">${sigDots(A.signals)}<span>Price edge with ${t.yes} signal${t.yes > 1 ? 's' : ''} for and ${t.against} against. Stake guide: ${tr.size} (${UI.money(Math.round(u / 20) * 10, cur())}).</span></div>`;
+      else if (A.ev.edge >= Sig.CONST.MIN_EDGE) confirm = `<div class="confirm">${sigDots(A.signals)}<span>Price edge only. Signals don't back it (${t.yes} for, ${t.against} against), so it ranks as "Best available" at most.</span></div>`;
+      else if (topIdx >= 0) confirm = `<div class="confirm">${sigDots(A.signals)}<span>Top Pick #${topIdx + 1} only because you asked for at least ${MIN_PICKS}. Small or no edge: ${UI.money(Math.round(u / 40) * 10, cur())} max, or skip.</span></div>`;
+    }
+    if (!isProp && A.edgeLow !== undefined && A.edgeLow !== null && A.ev && A.ev.edge >= Sig.CONST.MIN_EDGE) confirm += robustChip({ edgeLow: A.edgeLow, robust: A.robust });
+    if (isProp) {
+      const ps = marketRecord('prop');
+      confirm += `<div class="confirm risk">${ICON.warn}<span><b>Higher-risk market.</b> Books usually charge more on props, and props are left out of Top Picks.${ps.w + ps.l ? ` Your settled props: ${ps.w}-${ps.l}, ${UI.money(ps.profit, cur(), true)} (ROI ${UI.signedPct(ps.roi)}).` : ''}</span></div>`;
     }
 
     // ---- Tabs
@@ -744,15 +1037,17 @@
     let why = metrics, market = '', charts = '';
     if (!isProp) {
       const sideMu = a.market === 'total' ? ctx.final.total : (a.side === 'home' ? ctx.final.margin : -ctx.final.margin);
-      const t = a.side === 'away' ? g.away : g.home;
-      const chart = a.market === 'total'
+      const t = a.market === 'teamtotal' ? (a.teamSide === 'away' ? g.away : g.home) : a.side === 'away' ? g.away : g.home;
+      const chart = a.market === 'teamtotal'
+        ? UI.distChart({ mu: ctx.teamPts[a.teamSide], sd: ctx.sdTeam, cut: a.line, winAbove: a.side === 'over', cutLabel: `Line ${a.line}`, muLabel: `${t.abbr} ${ctx.teamPts[a.teamSide].toFixed(1)}` })
+        : a.market === 'total'
         ? UI.distChart({ mu: ctx.final.total, sd: ctx.sdTotal, cut: a.line, winAbove: a.side === 'over', cutLabel: `Line ${a.line}`, muLabel: `Model ${ctx.final.total.toFixed(1)}` })
         : UI.distChart({ mu: sideMu, sd: ctx.sdMargin, cut: a.market === 'winner' ? 0 : -a.line, winAbove: true,
             cutLabel: a.market === 'winner' ? 'Win' : `Cover ${fmtLine(a.line)}`, muLabel: `${t.abbr} ${sideMu >= 0 ? '+' : '−'}${Math.abs(sideMu).toFixed(1)}` });
       charts = `<div class="block flush">
         <h4>Projected score</h4>
         <div class="proj">${UI.logo(g.home, 30)}<b>${esc(g.home.abbr)}</b><span class="ps">${ctx.final.homePts}</span><em>–</em><span class="ps">${ctx.final.awayPts}</span><b>${esc(g.away.abbr)}</b>${UI.logo(g.away, 30)}</div>
-        <div class="chart">${chart}<small class="cap">${a.market === 'total' ? 'Distribution of the final combined score' : `Distribution of ${esc(t.abbr)}'s final margin`}. Shaded area = your bet wins.</small></div>
+        <div class="chart">${chart}<small class="cap">${a.market === 'total' ? 'Distribution of the final combined score' : a.market === 'teamtotal' ? `Distribution of ${esc(t.abbr)}'s points` : `Distribution of ${esc(t.abbr)}'s final margin`}. Shaded area = your bet wins.</small></div>
       </div>`;
       why += factorsHTML(ctx, g) + linesCompareHTML(ctx, g);
       if (A.signals) {
@@ -866,6 +1161,14 @@
       model: { pCond: A.pCond, edge: A.ev.edge, verdict: A.verdict.key, fairDec: 1 / A.pCond },
       againstModel: A.ev.edge < 0.015
     };
+    if (a.market === 'teamtotal') bet.team = a.teamSide;
+    if (a.market !== 'prop' && A.signals) {
+      bet.model.robust = !!A.robust;
+      const tr = Sig.tier({ edge: A.ev.edge, tally: Sig.tally(A.signals), newsBlock: Sig.bigMoves(g).length > 0 });
+      const tp = S.scan.result ? S.scan.result.picks.findIndex((x) => x.game.id === g.id && x.market === a.market && x.side === a.side && (a.market !== 'teamtotal' || x.team === a.teamSide)) : -1;
+      if (tp >= 0) bet.model.topRank = tp + 1;
+      bet.model.tier = tr.rank <= 1 ? tr.key : tp >= 0 ? 'best' : 'none';
+    } else if (a.market === 'prop') bet.model.tier = 'prop';
     if (a.market === 'prop') {
       const t = A.prop.team;
       bet.player = { id: a.playerId, name: playerName(a.playerId), teamId: t.id, teamAbbr: t.abbr };
@@ -890,6 +1193,7 @@
     }
     if (!S.summaries[id] && !S.sumErr[id]) loadSummary(id);
     const sum = S.summaries[id];
+    if (sum && (!S.recent[g.home.id] || !S.recent[g.away.id])) ensureRecentFor(g);
     const ctx = ctxFor(id);
     const o = g.odds;
 
@@ -906,24 +1210,26 @@
     let bestHTML;
     if (!o) bestHTML = '<p class="c-muted">No sportsbook odds yet. Use the Fair Lines below and compare with your book.</p>';
     else {
-      const big = Sig.bigMoves(g).length > 0;
-      const rows = bets.map((b) => { const sg = Sig.signals(b, g, ctx, S.season, sum); return { b, sg, ok: Sig.qualifies(b.edge, Sig.tally(sg)) && !big }; });
-      const anyOk = rows.some((r) => r.ok);
-      const priceOnly = rows.filter((r) => !r.ok && r.b.edge >= Sig.CONST.MIN_EDGE).length;
-      const li = ({ b, sg, ok }, i) => `<li class="${ok ? 'top' : ''}">
-          ${ok ? misreadBadge() : UI.badge(b.verdict, true)}
+      const news = Sig.bigMoves(g), big = news.length > 0;
+      const rows = bets.map((b) => {
+        const sg = Sig.signals(b, g, ctx, S.season, sum);
+        const x = Object.assign({}, b, { signals: sg, tally: Sig.tally(sg), newsBlock: big });
+        return { b, sg, t: Sig.tier(x) };
+      }).sort((p1, p2) => p1.t.rank - p2.t.rank || (p2.b.edge * 100 + 0.8 * (Sig.tally(p2.sg).yes - Sig.tally(p2.sg).against)) - (p1.b.edge * 100 + 0.8 * (Sig.tally(p1.sg).yes - Sig.tally(p1.sg).against)));
+      const anyTier = rows.some((r) => r.t.rank <= 1);
+      const li = ({ b, sg, t }) => `<li class="${t.rank === 0 ? 'top' : ''}">
+          ${t.rank <= 1 ? tierBadge(t) : UI.badge(b.verdict, true)}
           <span class="bb-l"><b>${esc(b.label)}</b><small>@ ${oddsTxt(b.dec)} · model ${UI.pct(b.pCond)} vs need ${UI.pct(b.breakEven)}</small></span>
           <details class="bb-sig"><summary>${sigDots(sg)}</summary>${sigList(sg)}</details>
-          <span class="edge c-${ok ? 'good' : b.verdict.tone}">${UI.signedPct(b.edge)}</span>
+          <span class="edge c-${t.rank <= 1 ? t.tone : b.verdict.tone}">${UI.signedPct(b.edge)}</span>
           <button class="btn sm" data-act="analyze-pick" data-id="${g.id}" data-market="${b.market}" data-side="${b.side}" data-line="${b.line === null ? '' : b.line}" data-am="${b.american}">Analyze</button>
         </li>`;
       let note = '';
-      if (!anyOk) note = `<div class="pass-note">${UI.badge(M.VERDICTS.pass)}<span>${priceOnly
-        ? `No market misread in this game. ${priceOnly} market${priceOnly > 1 ? 's have' : ' has'} a price edge, but the signals don't confirm it.`
-        : 'No value at DraftKings prices. Passing is a winning decision too. Compare our Fair Lines with your book.'}</span></div>`;
+      if (big) note = `<div class="warn">${ICON.warn}<span>${esc(news.join(' · '))}. Picks in this game are held back until you check the news.</span></div>`;
+      else if (!anyTier) note = `<div class="pass-note">${UI.badge(M.VERDICTS.pass)}<span>No Misread or Lean in this game. Passing is a winning decision too. Compare our Fair Lines with your book.</span></div>`;
       const top = rows.slice(0, 2), rest = rows.slice(2);
       bestHTML = note + `<ul class="bb">${top.map(li).join('')}</ul>` +
-        (rest.length ? `<details class="bb-more"><summary>Show all ${rows.length} markets</summary><ul class="bb">${rest.map((r, k) => li(r, k + 2)).join('')}</ul></details>` : '');
+        (rest.length ? `<details class="bb-more"><summary>Show all ${rows.length} markets</summary><ul class="bb">${rest.map(li).join('')}</ul></details>` : '');
     }
     const gameStarted = g.state !== 'pre';
 
@@ -942,6 +1248,11 @@
       <tr><th>Spread</th><td><b>${esc(g.home.abbr)} ${fmtLine(-M.roundHalf(ctx.final.margin))}</b></td><td>${o && o.spread.home !== null ? `${esc(g.home.abbr)} ${fmtLine(o.spread.home)}` : '—'}</td><td>${o ? move(o.spread.openHome, o.spread.home, g.home.abbr, g.away.abbr) : '—'}</td><td>${hd ? holdChip(hd.spread) : '—'}</td></tr>
       <tr><th>Total</th><td><b>${M.roundHalf(ctx.final.total)}</b></td><td>${o && o.total.line !== null ? o.total.line : '—'}</td><td>${totMove}</td><td>${hd ? holdChip(hd.total) : '—'}</td></tr>
       <tr><th>Moneyline</th><td><b>${esc(g.home.abbr)} ${fairML(ctx.final.homeProb)} / ${esc(g.away.abbr)} ${fairML(1 - ctx.final.homeProb)}</b></td><td>${o ? `${amTxt(o.ml.home)} / ${amTxt(o.ml.away)}` : '—'}</td><td>${o && o.ml.openHome ? `${amTxt(o.ml.openHome)} → ${amTxt(o.ml.home)}` : '<span class="c-muted">—</span>'}</td><td>${hd ? holdChip(hd.ml) : '—'}</td></tr>
+      ${(() => { const imp = Model.impliedTeamTotals(o); return ['home', 'away'].map((sd) => { const T = sd === 'home' ? g.home : g.away; const mu = ctx.teamPts[sd];
+        const mv = imp && imp.open ? imp[sd] - imp.open[sd] : null;
+        return `<tr><th>${esc(T.abbr)} team total</th><td><b>${mu.toFixed(1)}</b></td><td>${imp ? `${imp[sd].toFixed(1)} <small class="c-muted">implied</small>` : '—'}</td>
+          <td>${imp && imp.open ? (Math.abs(mv) < 0.05 ? '<span class="c-muted">No move</span>' : `${imp.open[sd].toFixed(1)} → ${imp[sd].toFixed(1)} <span class="mv">${mv > 0 ? '▲' : '▼'}</span>`) : '<span class="c-muted">—</span>'}</td>
+          <td>${imp ? `<button class="btn ghost sm" data-act="analyze-tt" data-id="${g.id}" data-team="${sd}" data-side="${mu >= imp[sd] ? 'over' : 'under'}" data-line="${Sig.nearHalf(imp[sd])}">Analyze</button>` : '—'}</td></tr>`; }).join(''); })()}
       </tbody></table>
       <small class="cap">Line movement shows where the money went. Hold is the book's built-in cut: about 4.5% is standard, and above 5% means you're paying extra for this bet.</small>
       ${Sig.bigMoves(g).map((t) => `<div class="warn">${ICON.warn}<span>${esc(t)}. Big moves usually mean injury or lineup news.</span></div>`).join('')}`;
@@ -968,7 +1279,7 @@
       const list = ctx.injNotes[t.id] || [];
       if (!sum) return S.sumErr[g.id] ? `<p class="c-bad">Injury report unavailable</p>` : UI.skeleton('80%', '14px');
       if (!list.length) return '<p class="c-muted">No injuries reported</p>';
-      return `<ul class="inj">${list.map((i) => `<li><span class="st st-${/out/i.test(i.status) ? 'out' : 'gtd'}">${esc(i.status)}</span><b>${esc(i.name)}</b><small>${esc(i.pos)}${i.what ? ' · ' + esc(i.what) : ''}${i.applied ? ' · <em>moves the line</em>' : !i.recent && /out/i.test(i.status) ? ' · long-term (already in ratings)' : ''}</small></li>`).join('')}</ul>`;
+      return `<ul class="inj">${list.map((i) => `<li><span class="st st-${/out/i.test(i.status) ? 'out' : 'gtd'}">${esc(i.status)}</span><b>${esc(i.name)}</b><small>${esc(i.pos)}${i.what ? ' · ' + esc(i.what) : ''}${i.applied ? ` · <em>moves the line ${i.impact.toFixed(1)} pts</em>${i.basis ? ` (${esc(i.basis)})` : ''}` : /out/i.test(i.status) ? (i.recentMin === null || i.recentMin === undefined ? (i.recent ? ' · missed recent games' : ' · long-term (already in ratings)') : ' · not in the rotation lately') : ''}</small></li>`).join('')}</ul>`;
     };
     const last5 = (t) => {
       const l = sum && sum.lastFive[t.id];
@@ -999,10 +1310,11 @@
           <div class="p-head"><h3>Fair lines vs market</h3></div>
           ${fairHTML}
         </div>
-        <div class="panel span2">
-          <div class="p-head"><h3>Player prop lines</h3><small>Team leaders · our 50/50 lines · tap a number to analyze</small></div>
+        <details class="panel span2 props-panel">
+          <summary class="p-head"><h3>Player prop lines <span class="tag risk">Higher risk</span></h3><small>Team leaders · our 50/50 lines · tap a number to analyze</small></summary>
+          <p class="fine">Props usually carry a bigger book cut (often 6–10% vs about 4.5% on team markets) and are left out of Top Picks.</p>
           ${propsHTML}
-        </div>
+        </details>
         <div class="panel">
           <div class="p-head"><h3>Team comparison</h3></div>
           ${cmp}
@@ -1083,6 +1395,77 @@
   /* ==================================================================
      VIEW: My Bets
      ================================================================== */
+  /* ---------- Record by market / tier ---------- */
+  function aggBets(arr) {
+    const settled = arr.filter((b) => ['won', 'lost', 'push', 'void'].includes(b.status));
+    const w = settled.filter((b) => b.status === 'won').length, l = settled.filter((b) => b.status === 'lost').length;
+    const staked = settled.filter((b) => b.status === 'won' || b.status === 'lost').reduce((x, b) => x + b.stake, 0);
+    const profit = settled.reduce((x, b) => x + Store.profit(b), 0);
+    const clv = arr.filter((b) => b.clv && isFinite(b.clv.ev));
+    return { n: arr.length, settled: settled.length, w, l, p: settled.length - w - l, staked, profit, roi: staked > 0 ? profit / staked : 0,
+      clv: clv.length ? M.mean(clv.map((b) => b.clv.ev)) : null, clvN: clv.length };
+  }
+  function marketRecord(market) { return aggBets(Store.bets().filter((b) => b.market === market)); }
+  function breakdownHTML(all) {
+    if (!all.some((b) => b.status !== 'pending')) return '';
+    const row = (label, x, cls) => x.n ? `<tr class="${cls || ''}"><th>${label}</th><td>${x.w}-${x.l}${x.p ? '-' + x.p : ''}</td>
+      <td class="${x.profit > 0 ? 'c-good' : x.profit < 0 ? 'c-bad' : ''}">${UI.money(x.profit, cur(), true)}</td>
+      <td class="${x.roi > 0 ? 'c-good' : x.roi < 0 ? 'c-bad' : ''}">${x.settled ? UI.signedPct(x.roi) : '—'}</td>
+      <td>${x.clv !== null ? UI.signedPct(x.clv) : '—'}</td><td class="c-muted">${x.settled}/${x.n}</td></tr>` : '';
+    const by = (fn) => aggBets(all.filter(fn));
+    const team = by((b) => b.market !== 'prop'), props = by((b) => b.market === 'prop');
+    let verdict = '';
+    if (props.settled >= 5 && team.settled >= 5) {
+      const gap = team.roi - props.roi;
+      verdict = `<p class="fine">${Math.abs(gap) < 0.05 ? 'Props and team bets are performing about the same so far.' : gap > 0
+        ? `Team bets are beating props by ${Math.round(gap * 100)} points of ROI.` : `Props are beating team bets by ${Math.round(-gap * 100)} points of ROI.`}
+        ${props.settled + team.settled < 60 ? ` With ${props.settled + team.settled} settled bets this can still be luck. CLV is the faster tell.` : ''}</p>`;
+    }
+    const head = '<thead><tr><th></th><th>Record</th><th>Profit</th><th>ROI</th><th>Avg CLV</th><th>Settled</th></tr></thead>';
+    return `<div class="panel brk"><div class="brk-grid">
+      <div><h4>By market</h4><table class="tbl brk-t">${head}<tbody>
+        ${row('Winner', by((b) => b.market === 'winner'))}${row('Spread', by((b) => b.market === 'spread'))}${row('Total', by((b) => b.market === 'total'))}${row('Team total', by((b) => b.market === 'teamtotal'))}
+        ${row('Team markets', team, 'sum')}${row('Player props', props, 'risk')}</tbody></table>${verdict}</div>
+      <div><h4>By tier <small>at the time you saved</small></h4><table class="tbl brk-t">${head}<tbody>
+        ${row('◎ Misread', by((b) => b.model && b.model.tier === 'misread'))}${row('▲ Lean', by((b) => b.model && b.model.tier === 'lean'))}
+        ${row('○ Best available', by((b) => b.model && b.model.tier === 'best'))}${row('From Top Picks', by((b) => b.model && b.model.topRank), 'sum')}
+        ${row('No tier', by((b) => b.market !== 'prop' && (!(b.model && b.model.tier) || b.model.tier === 'none')))}</tbody></table>
+        <p class="fine">If "Best available" keeps losing while Misreads hold up, that's the data telling you to stop at the top tiers.</p></div>
+    </div></div>`;
+  }
+
+  function trackerHTML() {
+    const sh = Store.shadow();
+    const head = `<div class="p-head"><div><h3>Pick tracker</h3><small>Every Top Pick and team-total angle the app showed, bet or not, graded at the price first seen.</small></div>
+      <div class="row gap"><button class="btn sm" data-act="export-review">Export for review (JSON)</button><button class="btn ghost sm" data-act="export-csv">Export CSV</button></div></div>`;
+    if (!sh.length) return `<div class="panel tracker">${head}<p class="c-muted">Nothing logged yet. Picks are logged automatically each time the Slate scans.</p></div>`;
+    const rs = reviewSummary(sh);
+    const first = sh.reduce((m, e) => (e.firstSeenAt < m ? e.firstSeenAt : m), sh[0].firstSeenAt);
+    const days = Math.max(0, Math.floor((Date.now() - new Date(first).getTime()) / 86400000));
+    const rec = (x) => `${x.w}-${x.l}${x.p ? '-' + x.p : ''}`;
+    const row = (label, x, cls) => x.n ? `<tr class="${cls || ''}"><th>${label}</th><td>${x.n}</td><td>${rec(x)}</td><td>${x.winPct === null ? '—' : UI.pct(x.winPct, 0)}</td>
+      <td class="${x.units > 0 ? 'c-good' : x.units < 0 ? 'c-bad' : ''}">${x.settled ? (x.units >= 0 ? '+' : '−') + Math.abs(x.units).toFixed(2) + 'u' : '—'}</td>
+      <td class="${x.roi > 0 ? 'c-good' : x.roi < 0 ? 'c-bad' : ''}">${x.roi === null ? '—' : UI.signedPct(x.roi)}</td>
+      <td>${x.clv === null ? '—' : UI.signedPct(x.clv)}</td><td class="c-muted">${x.clvN ? `${x.beat}/${x.clvN}` : '—'}</td></tr>` : '';
+    const recentRows = sh.slice().sort((a, b) => (b.startTime > a.startTime ? 1 : -1)).slice(0, 12).map((e) => {
+      const f = e.first, t = Sig.TIERS[f.tier];
+      return `<tr><td class="c-muted">${UI.dayLocal(e.startTime)}</td><td>${t ? `<span class="tag tier-${f.tier}">${t.icon}${f.rank ? ' #' + f.rank : ''}</span>` : '<span class="tag">TT</span>'}</td>
+        <td><b>${esc(f.label)}</b> <small class="c-muted">@ ${oddsTxt(f.dec)}${e.estimated ? ' est.' : ''}</small></td>
+        <td>${UI.signedPct(f.edge)}</td><td><span class="tag res-${e.status}">${e.status.toUpperCase()}</span></td>
+        <td>${e.clv ? `<span class="${e.clv.ev > 0 ? 'c-good' : 'c-bad'}">${UI.signedPct(e.clv.ev)}</span>` : '—'}</td></tr>`;
+    }).join('');
+    return `<div class="panel tracker">${head}
+      <div class="tr-meta"><span><b>${sh.length}</b> picks logged since ${UI.dayLocal(first)}</span><span class="sep"></span><span><b>${rs.all.settled}</b> graded · ${rs.all.pending} pending</span>
+        <span class="sep"></span><span>${days >= 7 ? '<b class="c-good">A week of data: ready to export for review</b>' : `Day ${days + 1} of 7`}</span></div>
+      <div class="tbl-wrap"><table class="tbl brk-t"><thead><tr><th></th><th>Picks</th><th>Record</th><th>Win %</th><th>Units</th><th>ROI</th><th>Avg CLV</th><th>Beat close</th></tr></thead><tbody>
+        ${row('◎ Misread', rs.byTier.misread)}${row('▲ Lean', rs.byTier.lean)}${row('○ Best available', rs.byTier.best)}${row('All Top Picks', rs.top, 'sum')}
+        ${row('Robust (holds at 30%)', rs.robust)}${row('Fragile', rs.fragile)}${row('Team total angles (est.)', rs.angles, 'risk')}
+      </tbody></table></div>
+      <details class="tr-recent"><summary>Latest picks</summary><div class="tbl-wrap"><table class="tbl brk-t recent"><tbody>${recentRows}</tbody></table></div></details>
+      <p class="fine">Units use the tier stake guide (Misread 1u, Lean ½u, Best available ¼u). Results settle about 2–3 hours after tip-off when you open the app. Save exports to <b>Coding\\NBA\\exports</b> so I can read them.</p>
+    </div>`;
+  }
+
   function viewBets() {
     const all = Store.bets();
     const st = Store.stats(all);
@@ -1122,6 +1505,8 @@
         ${card('Beat the close', cs.n ? `${cs.beat}/${cs.n}` : '—', cs.n ? `${Math.round((cs.beat / cs.n) * 100)}% of bets got a better price than closing` : 'the truest skill test')}
       </div>
       ${luckHTML}
+      ${breakdownHTML(all)}
+      ${trackerHTML()}
       ${st.all.n >= 10 ? `<p class="fine">Model-backed vs against-model: after enough bets, this tells you whether your gut or the model is the better judge. 50+ settled bets before drawing conclusions.</p>` : ''}
       <div class="row gap wrap">
         <div class="chips">${chip('all', 'All', all.length)}${chip('pending', 'Pending')}${chip('live', 'Live', liveN)}${chip('settled', 'Settled')}</div>
@@ -1151,6 +1536,10 @@
       } else if (b.market === 'prop' && g.value !== null && g.value !== undefined) {
         const pctv = Math.min(100, (g.value / Math.max(b.line, 0.5)) * 100);
         bar = `<div class="pbar ${g.value > b.line ? (b.side === 'over' ? 'ok' : 'no') : ''}"><i style="width:${pctv.toFixed(0)}%"></i></div><small>${esc(b.player.name)}: ${g.value} ${Model.STATS[b.stat].short} / ${b.line}${g.min !== undefined ? ` · ${g.min} min` : ''}</small>`;
+      } else if (b.market === 'teamtotal' && g.value !== null && g.value !== undefined) {
+        const T = b.team === 'away' ? b.away.abbr : b.home.abbr;
+        const pctv = Math.min(100, (g.value / b.line) * 100);
+        bar = `<div class="pbar"><i style="width:${pctv.toFixed(0)}%"></i></div><small>${esc(T)} ${g.value} / ${b.line}${g.pace ? ` · pace ${g.pace}` : ''}</small>`;
       } else if ((b.market === 'spread' || b.market === 'winner') && g.value !== null) {
         const t = b.side === 'home' ? b.home.abbr : b.away.abbr;
         const raw = b.market === 'spread' ? g.value - b.line : g.value;
@@ -1162,7 +1551,9 @@
     if (b.clv && b.close) {
       const c = b.close;
       const team = b.market === 'spread' ? (b.side === 'home' ? b.home.abbr : b.away.abbr) + ' ' : '';
-      const ln = b.market === 'winner' ? '' : b.market === 'spread' ? team + fmtLine(c.line) + ' ' : (b.market === 'total' ? (b.side === 'over' ? 'O ' : 'U ') : '') + c.line + ' ';
+      const ln = b.market === 'winner' ? '' : b.market === 'spread' ? team + fmtLine(c.line) + ' '
+        : b.market === 'teamtotal' ? `${b.team === 'away' ? b.away.abbr : b.home.abbr} ${b.side === 'over' ? 'O' : 'U'} ${(+c.line).toFixed(1)} (implied) `
+        : (b.market === 'total' ? (b.side === 'over' ? 'O ' : 'U ') : '') + c.line + ' ';
       const pts = b.clv.pts;
       clvHTML = `<div class="clv ${b.clv.ev > 0 ? 'pos' : 'neg'}"><span>Closed ${esc(ln)}@ ${oddsTxt(c.dec)}${c.src === 'manual' ? ' (manual)' : ''}</span>
         ${pts !== null && Math.abs(pts) > 1e-9 ? `<span>${pts > 0 ? 'Beat' : 'Missed'} the close by ${Math.abs(pts).toFixed(1).replace(/\.0$/, '')} pt${Math.abs(pts) === 1 ? '' : 's'}</span>` : ''}
@@ -1188,6 +1579,7 @@
       ${clvHTML}
       <div class="bet-foot">
         ${UI.badge(v, true)}<small>edge at save ${UI.signedPct(b.model ? b.model.edge : null)}</small>
+        ${b.model && b.model.tier && Sig.TIERS[b.model.tier] ? `<span class="tag tier-${b.model.tier}">${Sig.TIERS[b.model.tier].icon} ${esc(Sig.TIERS[b.model.tier].label)}${b.model.topRank ? ` #${b.model.topRank}` : ''}</span>` : ''}
         ${b.againstModel ? '<span class="tag am">Against model</span>' : ''}
         ${b.manual ? '<span class="tag am">Manual</span>' : ''}
         <span class="grow"></span>
@@ -1198,6 +1590,7 @@
 
   async function updateResults(silent) {
     if (S.updating) return;
+    settleShadow().then((n) => { if (n && !silent) UI.toast(`${n} tracked pick${n > 1 ? 's' : ''} graded.`, 'good'); });
     const all0 = Store.bets();
     const pend = all0.filter((b) => b.status === 'pending');
     const needClose = all0.filter((b) => b.status !== 'pending' && !b.close && !b.closeChecked && b.market !== 'prop');
@@ -1243,13 +1636,61 @@
   /* ==================================================================
      VIEW: Settings
      ================================================================== */
+  /* ------------------------------------------------------------------
+     Sync (GitHub Gist)
+     ------------------------------------------------------------------ */
+  const Sync = window.CE.Sync;
+  function syncBadge() {
+    const st = Sync ? Sync.state : 'off';
+    const c = Sync ? Sync.cfg() : {};
+    const label = st === 'off' ? 'Not synced' : st === 'syncing' ? 'Syncing…' : st === 'error' ? 'Sync error' : st === 'offline' ? 'Offline'
+      : c.lastSyncAt ? 'Synced ' + UI.ago(c.lastSyncAt) : 'Synced';
+    return `<span class="sync-dot s-${st}"></span><span class="sync-l">${esc(label)}</span>`;
+  }
+  function paintSyncBadge() {
+    const el = document.getElementById('sync-ind');
+    if (el) { el.innerHTML = syncBadge(); el.title = Sync && Sync.message ? Sync.message : 'Sync settings'; }
+    const p2 = document.getElementById('sync-panel');
+    if (p2 && route().name === 'settings') p2.innerHTML = syncPanelBody();
+  }
+  function syncPanelBody() {
+    if (!Sync) return '';
+    const c = Sync.cfg();
+    const on = Sync.configured();
+    if (!on) {
+      return `<p class="c-muted">Your bets, pick tracker and settings are saved in this browser only. Connect a GitHub token to keep your laptop and phone in sync through one secret gist in your own GitHub account.</p>
+        <ol class="steps">
+          <li>On GitHub: <b>Settings → Developer settings → Personal access tokens → Tokens (classic) → Generate new token (classic)</b>.</li>
+          <li>Note: <code>CourtEdge sync</code>. Expiration: your choice (1 year is fine). Tick <b>only</b> the <code>gist</code> box. Generate, then copy the token.</li>
+          <li>Paste it below and press Connect. Do the same on your other device with the <b>same token</b>.</li>
+        </ol>
+        <div class="row gap sync-connect"><input id="sync-token" type="password" autocomplete="off" spellcheck="false" placeholder="ghp_…" aria-label="GitHub token">
+          <button class="btn primary" data-act="sync-connect" ${Sync.state === 'syncing' ? 'disabled' : ''}>${Sync.state === 'syncing' ? 'Connecting…' : 'Connect'}</button></div>
+        ${Sync.state === 'error' && Sync.message ? `<p class="c-bad sync-err">${esc(Sync.message)}</p>` : ''}
+        <p class="fine">The token stays on this device and is only sent to GitHub. It can only read and write your gists, and you can revoke it on GitHub at any time. A secret gist doesn't show up in search, but anyone with its exact link can open it.</p>`;
+    }
+    const sh = Store.shadow().length, bets = Store.bets().length;
+    return `<div class="sync-status s-${Sync.state}">${syncBadge()}
+        ${c.lastSyncAt ? `<small>Last sync ${new Date(c.lastSyncAt).toLocaleString()}${c.lastRemoteDevice && c.lastRemoteDevice !== c.device ? ` · last upload from ${esc(c.lastRemoteDevice)}` : ''}</small>` : ''}</div>
+      ${Sync.state === 'error' || Sync.state === 'offline' ? `<p class="${Sync.state === 'error' ? 'c-bad' : 'c-muted'} sync-err">${esc(Sync.message)}</p>` : ''}
+      <div class="frow"><div><b>This device</b><small>Shown on the other device as the last uploader.</small></div>
+        <input type="text" data-in="sync-device" value="${esc(c.device)}" class="w-md" aria-label="Device name"></div>
+      <div class="frow"><div><b>Synced data</b><small>${bets} bet${bets === 1 ? '' : 's'} · ${sh} tracked pick${sh === 1 ? '' : 's'} · settings (not theme)</small></div>
+        <div class="row gap"><button class="btn" data-act="sync-now" ${Sync.state === 'syncing' ? 'disabled' : ''}>${ICON.refresh}<span>Sync now</span></button>
+        ${c.gistUrl ? `<a class="btn ghost" href="${esc(c.gistUrl)}" target="_blank" rel="noopener">Open gist</a>` : ''}</div></div>
+      <div class="frow"><div><b>Disconnect this device</b><small>Removes the token from this device. Your data stays here and in the gist.</small></div>
+        <button class="btn c-bad" data-act="sync-disconnect">Disconnect</button></div>
+      <p class="fine">Syncs when you open the app, when you come back to the tab, a few seconds after every change, and every 5 minutes. Bets merge instead of overwriting, so a bet made offline on your phone joins the laptop's list on the next sync.</p>`;
+  }
+
   function viewSettings() {
     const s = S.settings;
     const cs = Sig.clvStats(Store.bets());
     const clvNote = cs.n ? `You have ${cs.n} bet${cs.n > 1 ? 's' : ''} with CLV, average ${UI.signedPct(cs.avg)}.` : 'No CLV recorded yet.';
     const seg = (act, cur2, opts) => `<div class="seg">${opts.map(([v, l]) => `<button class="seg-b ${String(cur2) === String(v) ? 'on' : ''}" data-act="${act}" data-v="${v}">${l}</button>`).join('')}</div>`;
     return `<section class="page narrow">
-      <div class="page-head"><div><h1>Settings</h1><p class="sub">Saved on this device only.</p></div></div>
+      <div class="page-head"><div><h1>Settings</h1><p class="sub">${Sync && Sync.configured() ? 'Synced across your devices (theme and auto-refresh stay per device).' : 'Saved on this device only.'}</p></div></div>
+      <div class="panel form sync-panel"><h3>Sync between devices</h3><div id="sync-panel">${syncPanelBody()}</div></div>
       <div class="panel form">
         <div class="frow"><div><b>Odds format</b><small>How prices are shown. You can type either format anywhere.</small></div>${seg('set-odds', s.oddsFormat, [['decimal', 'Decimal 1.91'], ['american', 'American −110']])}</div>
         <div class="frow"><div><b>Bankroll (${esc(cur())})</b><small>Money set aside only for betting.</small></div><input type="text" inputmode="decimal" data-in="set-bankroll" value="${s.bankroll}"></div>
@@ -1301,6 +1742,7 @@
      Events
      ------------------------------------------------------------------ */
   const actions = {
+    'scan': () => runScan(true),
     'season-retry': () => { S.seasonErr = null; ensureSeason(); render(); },
     'retry': () => { if (!S.slate) loadSlate(S.dateKey, true); else render(); },
     'date-prev': () => { loadSlate(API.shiftKey(S.dateKey || API.etDateKey(), -1)); },
@@ -1336,14 +1778,21 @@
       a.side = v; if (a.market !== 'prop') a.oddsTouched = false;
       applyDefaults(); render();
     },
-    'an-team': (el) => { const a = S.an; if (a.teamSide === el.dataset.v) return; a.teamSide = el.dataset.v; a.playerId = null; a.line = null; a.lineTouched = false; render(); },
+    'an-team': (el) => { const a = S.an; if (a.teamSide === el.dataset.v) return; a.teamSide = el.dataset.v; a.playerId = null; a.line = null; a.lineTouched = false; if (a.market === 'teamtotal') applyDefaults(); render(); },
+    'an-std-odds': () => { S.an.odds = M.formatOdds(1.909, S.settings.oddsFormat); S.an.oddsTouched = true; render(); },
+    'analyze-tt': (el) => {
+      const d = el.dataset;
+      S.an = freshAnalyzer(d.id);
+      Object.assign(S.an, { market: 'teamtotal', teamSide: d.team, side: d.side, line: Number(d.line), lineTouched: true, odds: '', oddsTouched: false });
+      go('#/analyze/' + d.id);
+    },
     'an-player': (el) => { const a = S.an; a.playerId = el.dataset.id; a.line = null; a.lineTouched = false; render(); },
     'an-stat': (el) => { const a = S.an; a.stat = el.dataset.v; a.line = null; a.lineTouched = false; render(); },
     'an-step': (el) => {
       const a = S.an;
       const base = a.line === null ? 0 : a.line;
       a.line = M.roundHalf(base + Number(el.dataset.v));
-      if (a.market === 'prop' || a.market === 'total') a.line = Math.max(0.5, a.line);
+      if (a.market === 'prop' || a.market === 'total' || a.market === 'teamtotal') a.line = Math.max(0.5, a.line);
       a.lineTouched = true; render();
     },
     'an-suggest': (el) => { S.an.stake = el.dataset.v; const i = document.getElementById('an-stake'); if (i) i.value = el.dataset.v; updateAnalyzerLive(); },
@@ -1372,15 +1821,29 @@
       render();
     },
     'bet-del': (el) => { if (confirm('Delete this bet?')) { Store.deleteBet(el.dataset.id); render(); } },
+    'export-review': async () => { await settleShadow(); saveFile(`courtedge-review-${API.etDateKey()}.json`, reviewJSON(), 'application/json'); },
+    'export-csv': async () => { await settleShadow(); saveFile(`courtedge-picks-${API.etDateKey()}.csv`, reviewCSV(), 'text/csv'); },
     'export': () => download(`courtedge-backup-${API.etDateKey()}.json`, Store.exportJSON()),
     'clear-cache': () => { API.clearCache(); UI.toast('Cache cleared', 'good'); },
-    'delete-all': () => { if (confirm('Delete ALL saved bets? This cannot be undone.')) { Store.saveBets([]); UI.toast('All bets deleted'); render(); } },
+    'delete-all': () => { if (confirm(`Delete ALL saved bets?${Sync && Sync.configured() ? ' This also deletes them on your other synced devices.' : ''} This cannot be undone.`)) { Store.deleteAllBets(); UI.toast('All bets deleted'); render(); } },
+    'sync-connect': async () => {
+      const el = document.getElementById('sync-token');
+      const tok = el ? el.value : '';
+      try {
+        const r = await Sync.connect(tok);
+        UI.toast(r.created ? 'Connected. Created your sync gist and uploaded this device.' : `Connected. Merged with your sync gist (${r.bets} bets, ${r.picks} tracked picks).`, 'good');
+      } catch (e) { UI.toast(esc(e.message), 'bad'); }
+      S.settings = Store.settings(); render();
+    },
+    'sync-now': async () => { const r = await Sync.syncNow(); if (r && r.error) UI.toast(esc(r.error), 'bad'); else UI.toast(r && r.pulled ? 'Synced. Pulled changes from your other device.' : 'Synced. Everything is up to date.', 'good'); render(); },
+    'sync-disconnect': () => { if (confirm('Disconnect this device from sync? Your data stays on this device and in the gist.')) { Sync.disconnect(); UI.toast('Disconnected'); render(); } },
     'set-odds': (el) => { setSetting({ oddsFormat: el.dataset.v }); S.an.oddsTouched = false; applyDefaults(); render(); },
     'set-kelly': (el) => { setSetting({ kellyFraction: Number(el.dataset.v) }); render(); },
     'set-unlock': (el) => {
       const on = el.dataset.v === '1';
       if (on && !confirm('Unlocking Model Trust lets you make edges look bigger. Without a backtest, that usually means more losing bets. Unlock anyway?')) return;
       setSetting(on ? { modelTrustUnlocked: true } : { modelTrustUnlocked: false, modelWeight: Store.LOCKED_WEIGHT }, true);
+      S.scan.result = null; runScan();
       render();
     },
     'set-auto': (el) => { setSetting({ autoRefresh: el.dataset.v === '1' }); render(); },
@@ -1397,9 +1860,10 @@
 
   const changes = {
     'an-game': (el) => { S.an = freshAnalyzer(el.value); applyDefaults(); go('#/analyze/' + el.value); },
+    'sync-device': (el) => { const v = String(el.value || '').trim().slice(0, 30); if (v) { localStorage.setItem('ce_sync_v1', JSON.stringify(Object.assign(Sync.cfg(), { device: v }))); UI.toast('Saved', 'good'); } },
     'set-bankroll': (el) => { const n = Number(String(el.value).replace(/[^0-9.]/g, '')); if (n > 0) setSetting({ bankroll: n }); },
     'set-maxpct': (el) => { const n = Number(el.value); if (n > 0 && n <= 25) setSetting({ maxStakePct: n / 100 }); },
-    'set-weight': (el) => { if (!S.settings.modelTrustUnlocked) return; setSetting({ modelWeight: Number(el.value) / 100 }, true); render(); },
+    'set-weight': (el) => { if (!S.settings.modelTrustUnlocked) return; setSetting({ modelWeight: Number(el.value) / 100 }, true); S.scan.result = null; runScan(); render(); },
     'set-loss': (el) => { const n = Number(String(el.value).replace(/[^0-9.]/g, '')); if (n >= 0) setSetting({ dailyLossLimit: n }); },
     'import-file': (el) => {
       const f = el.files && el.files[0];
@@ -1441,11 +1905,13 @@
   }
   setInterval(() => {
     document.querySelectorAll('[data-ago]').forEach((el) => { el.textContent = UI.ago(Number(el.dataset.ago)); });
+    if (Sync && Sync.state === 'ok') { const el = document.getElementById('sync-ind'); if (el) el.innerHTML = syncBadge(); }
     if (document.hidden || !S.settings.autoRefresh) return;
     const now = Date.now();
     const started = Store.bets().some((b) => b.status === 'pending' && new Date(b.startTime).getTime() < now);
     if (started && now - lastBetsRefresh > 45000) { lastBetsRefresh = now; updateResults(true); }
     if (route().name === 'slate' && hasLive() && now - lastSlateRefresh > 60000) { lastSlateRefresh = now; refreshSlateQuiet(); }
+    if (now - (S.shadowAt || 0) > 10 * 60000) { S.shadowAt = now; settleShadow(); }
   }, 5000);
 
   /* ------------------------------------------------------------------
@@ -1453,8 +1919,15 @@
      ------------------------------------------------------------------ */
   applyTheme();
   render();
+  if (Sync) {
+    Sync.onState(() => paintSyncBadge());
+    Sync.onApplied(() => { S.settings = Store.settings(); applyTheme(); scheduleRender(); });
+    Sync.init();
+    paintSyncBadge();
+  }
   loadSlate(null).then(() => {
     const started = Store.bets().some((b) => b.status === 'pending' && new Date(b.startTime).getTime() < Date.now());
     if (started) { lastBetsRefresh = Date.now(); updateResults(true); }
+    S.shadowAt = Date.now(); settleShadow();
   });
 })();

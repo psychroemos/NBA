@@ -44,21 +44,43 @@
     s = s || Store.settings();
     return s.modelTrustUnlocked ? s.modelWeight : Store.LOCKED_WEIGHT;
   };
+  /* ---------- Change notifications (used by Sync) ---------- */
+  const listeners = [];
+  Store.onChange = (fn) => listeners.push(fn);
+  Store._silent = false;
+  const notify = (what) => { if (!Store._silent) listeners.forEach((fn) => { try { fn(what); } catch (e) { console.error(e); } }); };
+
+  // Settings that follow you across devices (theme and auto-refresh stay per device)
+  Store.SYNC_SETTINGS = ['oddsFormat', 'bankroll', 'kellyFraction', 'maxStakePct', 'modelWeight', 'modelTrustUnlocked', 'dailyLossLimit', 'currency'];
+
   Store.saveSettings = function (patch) {
-    const s = Object.assign(Store.settings(), patch);
+    const old = Store.settings();
+    const s = Object.assign({}, old, patch);
+    const changed = Store.SYNC_SETTINGS.some((k) => JSON.stringify(old[k]) !== JSON.stringify(s[k]));
+    if (changed && !Store._silent) s.syncUpdatedAt = Date.now();
     localStorage.setItem(SETTINGS_KEY, JSON.stringify(s));
+    if (changed) notify('settings');
     return s;
   };
+
+  /* ---------- Deleted-bet markers, so a delete on one device sticks on the others ---------- */
+  const TOMB_KEY = 'ce_tombstones_v1';
+  Store.tombstones = function () {
+    try { const o = JSON.parse(localStorage.getItem(TOMB_KEY) || '{}'); return o && typeof o === 'object' ? o : {}; } catch (e) { return {}; }
+  };
+  Store.saveTombstones = function (o) { localStorage.setItem(TOMB_KEY, JSON.stringify(o)); };
+  Store.betTime = (b) => b.updatedAt || b.settledAt || b.createdAt || '';
 
   Store.bets = function () {
     try { const a = JSON.parse(localStorage.getItem(BETS_KEY) || '[]'); return Array.isArray(a) ? a : []; }
     catch (e) { return []; }
   };
-  Store.saveBets = function (list) { localStorage.setItem(BETS_KEY, JSON.stringify(list)); };
+  Store.saveBets = function (list) { localStorage.setItem(BETS_KEY, JSON.stringify(list)); notify('bets'); };
   Store.addBet = function (bet) {
     const list = Store.bets();
     bet.id = 'b' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
     bet.createdAt = new Date().toISOString();
+    bet.updatedAt = bet.createdAt;
     bet.status = 'pending';
     list.unshift(bet);
     Store.saveBets(list);
@@ -67,10 +89,19 @@
   Store.updateBet = function (id, patch) {
     const list = Store.bets();
     const i = list.findIndex((b) => b.id === id);
-    if (i >= 0) { list[i] = Object.assign(list[i], patch); Store.saveBets(list); return list[i]; }
+    if (i >= 0) { list[i] = Object.assign(list[i], patch, { updatedAt: new Date().toISOString() }); Store.saveBets(list); return list[i]; }
     return null;
   };
-  Store.deleteBet = function (id) { Store.saveBets(Store.bets().filter((b) => b.id !== id)); };
+  Store.deleteBet = function (id) {
+    const t = Store.tombstones(); t[id] = new Date().toISOString(); Store.saveTombstones(t);
+    Store.saveBets(Store.bets().filter((b) => b.id !== id));
+  };
+  Store.deleteAllBets = function () {
+    const t = Store.tombstones(), now = new Date().toISOString();
+    Store.bets().forEach((b) => { t[b.id] = now; });
+    Store.saveTombstones(t);
+    Store.saveBets([]);
+  };
 
   /* ---------- Settlement ----------
      summary: parsed summary of the bet's game. Returns {status, value, progress} */
@@ -101,6 +132,11 @@
       out.value = tot;
       if (live) out.pace = Store.pace(tot, st.period, st.clock);
       if (done) out.status = decide(bet.side === 'over' ? tot - bet.line : bet.line - tot);
+    } else if (bet.market === 'teamtotal') {
+      const pts = bet.team === 'away' ? as : hs;
+      out.value = pts;
+      if (live) out.pace = Store.pace(pts, st.period, st.clock);
+      if (done) out.status = decide(bet.side === 'over' ? pts - bet.line : bet.line - pts);
     } else if (bet.market === 'prop') {
       const p = summary.box && summary.box[bet.player.id];
       if (p) {
@@ -154,7 +190,7 @@
   };
 
   Store.exportJSON = function () {
-    return JSON.stringify({ app: 'CourtEdge', version: 1, exportedAt: new Date().toISOString(), bets: Store.bets(), settings: Store.settings() }, null, 2);
+    return JSON.stringify({ app: 'CourtEdge', version: 2, exportedAt: new Date().toISOString(), bets: Store.bets(), settings: Store.settings(), shadow: Store.shadow() }, null, 2);
   };
   Store.importJSON = function (text) {
     const d = JSON.parse(text);
@@ -163,7 +199,90 @@
     const ids = new Set(existing.map((b) => b.id));
     const merged = existing.concat(d.bets.filter((b) => b && b.id && !ids.has(b.id)));
     Store.saveBets(merged.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt)));
+    if (Array.isArray(d.shadow)) {
+      const sh = Store.shadow(), keys = new Set(sh.map((e) => e.key));
+      Store.saveShadow(sh.concat(d.shadow.filter((e) => e && e.key && !keys.has(e.key))));
+    }
     return merged.length - existing.length;
+  };
+
+  /* ------------------------------------------------------------------
+     Pick tracker (shadow log): every pick the app showed, bet or not.
+     First-seen line and price are kept (that's the "entry"); later scans only
+     update the "last seen" fields until the game starts.
+     ------------------------------------------------------------------ */
+  const SHADOW_KEY = 'ce_shadow_v1';
+  Store.shadow = function () {
+    try { const a = JSON.parse(localStorage.getItem(SHADOW_KEY) || '[]'); return Array.isArray(a) ? a : []; } catch (e) { return []; }
+  };
+  Store.saveShadow = function (list) {
+    try { localStorage.setItem(SHADOW_KEY, JSON.stringify(list)); }
+    catch (e) { localStorage.setItem(SHADOW_KEY, JSON.stringify(list.slice(-1500))); }
+    notify('shadow');
+  };
+  Store.shadowKey = (p) => [p.eventId, p.market, p.team || '', p.side].join('|');
+  Store.logPicks = function (entries) {
+    const list = Store.shadow();
+    const idx = new Map(list.map((e, i) => [e.key, i]));
+    const now = new Date();
+    let added = 0;
+    entries.forEach((p) => {
+      const key = Store.shadowKey(p);
+      const started = new Date(p.startTime) <= now;
+      if (idx.has(key)) {
+        const e = list[idx.get(key)];
+        if (started || e.status !== 'pending') return;
+        Object.assign(e, { last: p.snap, lastSeenAt: now.toISOString(), seen: (e.seen || 1) + 1,
+          bestTier: rankOf(p.snap.tier) < rankOf(e.bestTier) ? p.snap.tier : e.bestTier });
+      } else {
+        if (started) return;
+        list.push({ key, eventId: p.eventId, startTime: p.startTime, dayKey: p.dayKey, home: p.home, away: p.away,
+          market: p.market, team: p.team || null, side: p.side, source: p.source, estimated: !!p.estimated,
+          first: p.snap, last: p.snap, bestTier: p.snap.tier, firstSeenAt: now.toISOString(), lastSeenAt: now.toISOString(), seen: 1,
+          status: 'pending' });
+        idx.set(key, list.length - 1);
+        added++;
+      }
+    });
+    Store.saveShadow(list);
+    return added;
+  };
+  const TIER_RANK = { misread: 0, lean: 1, best: 2 };
+  function rankOf(t) { return TIER_RANK[t] !== undefined ? TIER_RANK[t] : 9; }
+  Store.TIER_UNITS = { misread: 1, lean: 0.5, best: 0.25 };
+
+  // Settle one shadow entry from a game summary (uses the first-seen line and price)
+  Store.settleShadow = function (e, summary, closeFn, clvFn) {
+    const bet = { market: e.market, team: e.team, side: e.side, line: e.first.line, dec: e.first.dec };
+    const gr = Store.grade(bet, summary);
+    if (!gr || !gr.status) return false;
+    e.status = gr.status;
+    e.settledAt = new Date().toISOString();
+    e.final = { home: gr.homeScore, away: gr.awayScore, value: gr.value };
+    if (closeFn) {
+      const c = closeFn(bet, summary.closing);
+      if (c) { e.close = c; e.clv = clvFn(bet, c); }
+    }
+    return true;
+  };
+
+  Store.shadowStats = function (list, filter) {
+    const arr = list.filter(filter || (() => true));
+    const settled = arr.filter((e) => ['won', 'lost', 'push', 'void'].includes(e.status));
+    const w = settled.filter((e) => e.status === 'won').length, l = settled.filter((e) => e.status === 'lost').length;
+    let units = 0, risked = 0, flat = 0;
+    settled.forEach((e) => {
+      const u = Store.TIER_UNITS[e.first.tier] || 0.25;
+      if (e.status === 'won') { units += u * (e.first.dec - 1); flat += e.first.dec - 1; }
+      if (e.status === 'lost') { units -= u; flat -= 1; }
+      if (e.status === 'won' || e.status === 'lost') risked += u;
+    });
+    const clv = arr.filter((e) => e.clv && isFinite(e.clv.ev));
+    const graded = w + l;
+    return { n: arr.length, settled: settled.length, pending: arr.filter((e) => e.status === 'pending').length, w, l, p: settled.length - w - l,
+      winPct: graded ? w / graded : null, units, roi: risked > 0 ? units / risked : null, flat, flatRoi: graded ? flat / graded : null,
+      clv: clv.length ? clv.reduce((s, e) => s + e.clv.ev, 0) / clv.length : null, clvN: clv.length,
+      beat: clv.filter((e) => e.clv.ev > 0).length };
   };
 
   g.CE.Store = Store;

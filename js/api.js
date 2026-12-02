@@ -105,8 +105,9 @@
   API.standings = (opts) =>
     cached('standings', 30 * 60000, async () => P.parseStandings(await fetchJSON(STANDINGS)), opts);
 
+  // Finished games never change: keep their report for 30 days
   API.summary = (eventId, opts) =>
-    cached('sum:' + eventId, (opts && opts.live) ? 20000 : 3 * 60000,
+    cached('sum:' + eventId, (v) => (v && v.status && v.status.completed ? 30 * 86400000 : (opts && opts.live) ? 20000 : 3 * 60000),
       async () => P.parseSummary(await fetchJSON(SITE + '/summary?event=' + eventId)), opts);
 
   API.roster = (teamId, opts) =>

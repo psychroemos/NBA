@@ -20,6 +20,12 @@
     BPI_GAP: 0.03,         // BPI vs market win prob
     TOTAL_PTS: 2.0,        // adjusted-scoring total vs line
     TREND_PTS: 3.0,        // recent game totals vs line
+    TEAM_PTS: 1.5,         // team total: adjusted scoring vs line
+    TEAM_TREND: 2.5,       // team total: recent scoring vs line
+    ROBUST_EDGE: 0.01,     // edge that must survive at the low model-trust check
+    LOW_WEIGHT: 0.30,      // model trust used for the robustness check
+    BPI_CONFLICT: 0.20,    // our pure model vs ESPN BPI win-probability gap that triggers a warning
+    EST_DEC: 1.909,        // assumed price (−110) for estimated team-total lines
     MIN_AGREE: 3,          // signals needed for the Misreads board
     MIN_EDGE: 0.015,
     MAX_EDGE: 0.10
@@ -96,7 +102,11 @@
     const t = season && season.teams[teamId];
     const out = { b2b: false, threeIn4: false, fourIn6: false, rest: null, roadGame: 0, fatigue: 0, notes: [] };
     if (!t) return out;
-    const prev = t.games.filter((x) => x.key < key);
+    // Completed games plus scheduled-but-unplayed games (e.g. tonight's slate when scanning tomorrow)
+    const sched = (season.sched && season.sched[teamId]) || [];
+    const seen = new Set(t.games.map((x) => x.key));
+    const prev = t.games.concat(sched.filter((x) => !seen.has(x.key))).filter((x) => x.key < key)
+      .sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
     if (!prev.length) return out;
     const last = prev[prev.length - 1];
     out.rest = dayDiff(key, last.key) - 1;
@@ -149,6 +159,43 @@
     const H = season && season.teams[game.home.id], A = season && season.teams[game.away.id];
     const seasonOK = H && A && H.gp >= C.MIN_GP && A.gp >= C.MIN_GP;
     const fmt1 = (x) => (x >= 0 ? '+' : '\u2212') + Math.abs(x).toFixed(1);
+
+    if (bet.market === 'teamtotal') {
+      const over = bet.side === 'over', home = bet.team !== 'away';
+      const X = home ? game.home : game.away, Y = home ? game.away : game.home;
+      const SX = home ? H : A, SY = home ? A : H;
+      const line = bet.line;
+      if (seasonOK) {
+        const proj = season.lg + SX.shrink * SX.O + SY.shrink * SY.D + (home ? season.HCA / 2 : -season.HCA / 2);
+        const gap = (proj - line) * (over ? 1 : -1);
+        add('adjScore', 'Schedule-adjusted scoring', gap >= C.TEAM_PTS ? 'yes' : gap <= -C.TEAM_PTS ? 'against' : 'no',
+          `${X.abbr} offense vs ${Y.abbr} defense (opponent-adjusted) projects ${proj.toFixed(1)} vs line ${line}`);
+        const last = (t, k) => t.games.filter((x) => x.key < key).slice(-5).map((x) => x[k]);
+        const sc = M.mean(last(SX, 'pf')), al = M.mean(last(SY, 'pa'));
+        const avg = (sc + al) / 2, g2 = (avg - line) * (over ? 1 : -1);
+        add('trend', 'Recent scoring', g2 >= C.TEAM_TREND ? 'yes' : g2 <= -C.TEAM_TREND ? 'against' : 'no',
+          `${X.abbr} scored ${sc.toFixed(1)} and ${Y.abbr} allowed ${al.toFixed(1)} over their last 5`);
+      } else {
+        add('adjScore', 'Schedule-adjusted scoring', 'na', 'Not enough games yet');
+        add('trend', 'Recent scoring', 'na', 'Not enough games yet');
+      }
+      if (season) {
+        const fx = Sig.spot(season, X.id, key, home), fy = Sig.spot(season, Y.id, key, !home);
+        const tiredD = fy.fatigue - fx.fatigue;           // + = defense they face is more tired
+        const st = over ? (tiredD >= C.FATIGUE_GAP ? 'yes' : tiredD <= -C.FATIGUE_GAP ? 'against' : 'no')
+          : (tiredD <= -C.FATIGUE_GAP ? 'yes' : tiredD >= C.FATIGUE_GAP ? 'against' : 'no');
+        add('spot', 'Schedule spot', st, `${X.abbr}: ${fx.notes.join(', ') || 'normal rest'} · ${Y.abbr}: ${fy.notes.join(', ') || 'normal rest'}`);
+      } else add('spot', 'Schedule spot', 'na', 'Season data loading');
+      const imp = Model.impliedTeamTotals(o);
+      if (imp && imp.open) {
+        const now = home ? imp.home : imp.away, op = home ? imp.open.home : imp.open.away;
+        const mv = (now - op) * (over ? 1 : -1);
+        add('move', 'Line movement', mv >= C.MOVE_PTS ? 'yes' : mv <= -C.MOVE_PTS ? 'against' : 'no',
+          `Implied ${X.abbr} total ${op.toFixed(1)} → ${now.toFixed(1)} since open (from spread + total)`);
+      } else add('move', 'Line movement', 'na', 'No opening line');
+      add('bpi', 'ESPN BPI', 'na', 'BPI does not project team totals');
+      return out;
+    }
 
     if (bet.market === 'total') {
       const over = bet.side === 'over';
@@ -271,7 +318,7 @@
 
   const STORY = [
     ['luck', 'Record trap'], ['srs', 'Schedule-strength gap'], ['spot', 'Tired-legs spot'],
-    ['adjScore', 'Scoring mismatch'], ['trend', 'Pace shift'], ['bpi', 'Second model agrees'], ['move', 'Sharp money agrees']
+    ['adjScore', 'Scoring mismatch'], ['trend', 'Scoring trend'], ['bpi', 'Second model agrees'], ['move', 'Sharp money agrees']
   ];
   Sig.story = function (signals) {
     for (const [k, label] of STORY) if (signals.some((s) => s.key === k && s.state === 'yes')) return label;
@@ -289,7 +336,7 @@
      ------------------------------------------------------------------ */
   Sig.board = function (items, season) {
     const all = [];
-    items.forEach(({ game, ctx, summary }) => {
+    items.forEach(({ game, ctx, ctxLow, summary }) => {
       if (!ctx || game.state !== 'pre') return;
       const bets = Model.bestBets(ctx, game);
       const holds = Sig.gameHolds(game.odds);
@@ -299,6 +346,9 @@
         const hold = holds ? (b.market === 'winner' ? holds.ml : holds[b.market]) : null;
         const news = Sig.bigMoves(game);
         const newsBlock = news.length > 0;   // big move = lineup news; season ratings may be stale for this game
+        const edgeLow = ctxLow ? Model.evalTeam(ctxLow, b).edge : null;
+        b.edgeLow = edgeLow; b.robust = edgeLow !== null && edgeLow >= Sig.CONST.ROBUST_EDGE;
+        b.bpiGap = Sig.bpiGap(ctx);
         all.push(Object.assign({}, b, { game, signals, tally: t, hold, story: Sig.story(signals), news, newsBlock,
           ok: Sig.qualifies(b.edge, t) && !newsBlock,
           dir: b.market === 'total' ? 'total-' + b.side : 'side-' + b.side }));
@@ -322,7 +372,112 @@
       if (!x.ok && x.edge >= Sig.CONST.MIN_EDGE && x.edge < Sig.CONST.MAX_EDGE &&
         (!e.closest || x.tally.yes > e.closest.tally.yes || (x.tally.yes === e.closest.tally.yes && x.edge > e.closest.edge))) e.closest = x;
     });
-    return { picks, near, byGame, scanned: all.length, games: items.filter((i) => i.game.state === 'pre').length };
+    return { picks, near, byGame, all: uniq, scanned: all.length, games: items.filter((i) => i.game.state === 'pre').length };
+  };
+
+  // Register scheduled games (not yet played) so schedule spots see them
+  /* ------------------------------------------------------------------
+     Team total angles. ESPN has no team-total odds, so the line is estimated
+     from the spread and total (nearest .5) at an assumed −110. The user must
+     confirm the real line and price at their book.
+     ------------------------------------------------------------------ */
+  Sig.nearHalf = (x) => Math.round(x - 0.5) + 0.5;
+  Sig.teamTotalAngles = function (items, season, max) {
+    const out = [];
+    items.forEach(({ game, ctx, ctxLow, summary }) => {
+      if (!ctx || game.state !== 'pre') return;
+      const imp = Model.impliedTeamTotals(game.odds);
+      if (!imp) return;
+      const news = Sig.bigMoves(game);
+      [['home', game.home], ['away', game.away]].forEach(([team, T]) => {
+        const line = Sig.nearHalf(imp[team]);
+        const cands = ['over', 'under'].map((side) => {
+          const bet = { market: 'teamtotal', team, side, line, dec: Sig.CONST.EST_DEC };
+          const ev = Model.evalTeam(ctx, bet);
+          const signals = Sig.signals(bet, game, ctx, season, summary);
+          const tally = Sig.tally(signals);
+          const edgeLow = ctxLow ? Model.evalTeam(ctxLow, bet).edge : null;
+          const x = Object.assign({}, bet, ev, { game, signals, tally, news, newsBlock: news.length > 0, estimated: true,
+            label: `${T.abbr} ${side === 'over' ? 'Over' : 'Under'} ${line} (team total)`, implied: imp[team],
+            proj: ctx.teamPts[team], edgeLow, robust: edgeLow !== null && edgeLow >= Sig.CONST.ROBUST_EDGE, bpiGap: Sig.bpiGap(ctx),
+            story: Sig.story(signals), hold: null, dir: 'tt-' + team + '-' + side });
+          x.tier = Sig.tier(x); x.score = Sig.score(x);
+          return x;
+        }).sort((a, b) => b.edge - a.edge);
+        if (cands[0].tier.rank <= 1) out.push(cands[0]);
+      });
+    });
+    return out.sort((a, b) => a.tier.rank - b.tier.rank || b.score - a.score).slice(0, max || 3);
+  };
+
+  Sig.addSchedule = function (season, games, key) {
+    if (!season) return;
+    season.sched = season.sched || {};
+    (games || []).forEach((gm) => {
+      [[gm.home.id, true, gm.away.id], [gm.away.id, false, gm.home.id]].forEach(([id, home, opp]) => {
+        const list = season.sched[id] || (season.sched[id] = []);
+        if (!list.some((x) => x.key === key)) list.push({ key, home, opp, scheduled: true });
+      });
+    });
+  };
+
+  /* ------------------------------------------------------------------
+     Tiers: one shared definition used by Top Picks, Slate cards,
+     Deep Dive and the Analyzer, so the app never gives two answers.
+     ------------------------------------------------------------------ */
+  Sig.TIERS = {
+    misread: { key: 'misread', rank: 0, label: 'Misread', icon: '◎', tone: 'good', units: 1,
+      size: '1 unit', note: 'Price edge and 3+ independent signals agree' },
+    lean: { key: 'lean', rank: 1, label: 'Lean', icon: '▲', tone: 'lean', units: 0.5,
+      size: '½ unit', note: 'Price edge with partial signal support' },
+    best: { key: 'best', rank: 2, label: 'Best available', icon: '○', tone: 'neutral', units: 0.25,
+      size: '¼ unit or skip', note: 'Small or no edge, weak signal support. The least-bad option left' }
+  };
+  Sig.tier = function (x) {
+    const C = Sig.CONST, t = x.tally;
+    if (x.edge < C.MAX_EDGE && !x.newsBlock && Sig.qualifies(x.edge, t)) return Sig.TIERS.misread;
+    if (x.edge >= C.MIN_EDGE && x.edge < C.MAX_EDGE && !x.newsBlock && t.yes >= 2 && t.against < t.yes) return Sig.TIERS.lean;
+    return Sig.TIERS.best;
+  };
+  // Within a tier: price edge (in %) plus net signal support
+  Sig.score = function (x) { return x.edge * 100 + 0.8 * (x.tally.yes - x.tally.against) + (x.robust ? 1 : 0) - (x.bpiGap >= Sig.CONST.BPI_CONFLICT ? 1.5 : 0); };
+  // How far our pure model's home win% is from ESPN BPI (BPI accounts for injuries and lineups)
+  Sig.bpiGap = function (ctx) {
+    if (!ctx || ctx.bpiHome === null || ctx.bpiHome === undefined) return null;
+    return Math.abs(M.phi(ctx.ourMargin / Model.CONST.SD_MARGIN) - ctx.bpiHome);
+  };
+
+  /* ------------------------------------------------------------------
+     Top Picks: always return at least `min` team bets (when the slate allows),
+     ranked by tier then score. Order of preference:
+       1. one pick per game, no big line move, not "too good to be true", edge > -3%
+       2. a second pick from a game, but only a different market type (side vs total)
+       3. flagged candidates (big line move / edge > 10%), clearly marked
+     candidates: board.all entries (may span two dates)
+     ------------------------------------------------------------------ */
+  Sig.topPicks = function (candidates, min) {
+    min = min || 4;
+    const C = Sig.CONST;
+    const enrich = candidates.map((x) => Object.assign(x, { tier: Sig.tier(x), score: Sig.score(x),
+      flagged: x.newsBlock || x.edge >= C.MAX_EDGE }));
+    const order = (a, b) => a.tier.rank - b.tier.rank || b.score - a.score;
+    const sorted = enrich.slice().sort(order);
+    const picks = [];
+    const used = {};                  // gameId -> Set of market types used ('side' | 'total')
+    const type = (x) => (x.market === 'total' ? 'total' : 'side');
+    const take = (x) => { picks.push(x); (used[x.game.id] = used[x.game.id] || new Set()).add(type(x)); };
+    const clean = (x) => !x.flagged && x.edge > -0.03;
+    // Every misread and lean always makes the list (one per game direction already)
+    sorted.filter((x) => clean(x) && x.tier.rank <= 1).forEach((x) => { if (!(used[x.game.id] && used[x.game.id].has(type(x)))) take(x); });
+    // Fill: one per game
+    for (const x of sorted) { if (picks.length >= min) break; if (clean(x) && !used[x.game.id]) take(x); }
+    // Fill: second market type from a game
+    for (const x of sorted) { if (picks.length >= min) break; if (clean(x) && !picks.includes(x) && !(used[x.game.id] && used[x.game.id].has(type(x)))) take(x); }
+    // Last resort: flagged candidates
+    for (const x of sorted) { if (picks.length >= min) break; if (!picks.includes(x) && !(used[x.game.id] && used[x.game.id].has(type(x)))) take(x); }
+    picks.sort(order);
+    return { picks, counts: { misread: picks.filter((p) => p.tier.key === 'misread').length, lean: picks.filter((p) => p.tier.key === 'lean').length,
+      best: picks.filter((p) => p.tier.key === 'best').length }, scanned: candidates.length };
   };
 
   Sig.whyNot = function (x) {
@@ -345,9 +500,10 @@
     let p = 1 / close.dec;
     if (close.otherDec > 1) p = (1 / close.dec) / (1 / close.dec + 1 / close.otherDec);
     else p = p / 1.0476;                    // assume a standard 4.55% margin when the other side is unknown
-    let pBet = p, pts = null, approx = !(close.otherDec > 1);
+    let pBet = p, pts = null, approx = !(close.otherDec > 1) || !!close.implied;
     const Lb = bet.line, Lc = close.line;
     const sd = bet.market === 'spread' ? Model.CONST.SD_MARGIN : bet.market === 'total' ? Model.CONST.SD_TOTAL
+      : bet.market === 'teamtotal' ? Model.CONST.SD_TEAM
       : Math.max(1.2, 0.3 * Math.max(Lb || 0, 1));
     if (bet.market !== 'winner' && Lb !== null && Lb !== undefined && Lc !== null && Lc !== undefined) {
       if (bet.market === 'spread') {
@@ -380,6 +536,11 @@
       if (o.spread.home === null) return null;
       const home = bet.side === 'home';
       return { line: home ? o.spread.home : o.spread.away, dec: D(home ? o.spread.homeOdds : o.spread.awayOdds), otherDec: D(home ? o.spread.awayOdds : o.spread.homeOdds) };
+    }
+    if (bet.market === 'teamtotal') {
+      const imp = Model.impliedTeamTotals(o);
+      if (!imp) return null;
+      return { line: bet.team === 'away' ? imp.away : imp.home, dec: Sig.CONST.EST_DEC, otherDec: Sig.CONST.EST_DEC, implied: true };
     }
     if (bet.market === 'total') {
       if (o.total.line === null) return null;

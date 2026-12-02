@@ -15,8 +15,14 @@
     SHRINK_K: 8,         // early-season regression: rating * gp / (gp + K)
     B2B_PTS: 1.5,        // margin penalty for second night of back-to-back
     BPI_WEIGHT: 0.4,     // weight of ESPN BPI inside the model's win probability
-    RECENT_INJ_DAYS: 14  // injuries older than this are already in season ratings
+    RECENT_INJ_DAYS: 14, // injuries older than this are already in season ratings
+    ROTATION_MIN: 12,    // minutes in recent games to count as a rotation player
+    INJ_PTS_W: 0.12,     // margin points lost per point the player scores (scaled by minutes)
+    INJ_MIN_W: 0.03,     // extra margin points lost per minute (defense, rebounding, depth)
+    INJ_TEAM_CAP: 9      // max total injury adjustment for one team
   };
+  // A single team's score: var(X+Y) = SD_TOTAL², var(X−Y) = SD_MARGIN² → var(X) = (SD_TOTAL² + SD_MARGIN²) / 4
+  Model.CONST.SD_TEAM = Math.sqrt((Math.pow(Model.CONST.SD_TOTAL, 2) + Math.pow(Model.CONST.SD_MARGIN, 2)) / 4);
 
   const daysBetween = (a, b) => Math.abs(new Date(a) - new Date(b)) / 86400000;
   const fmtPts = (x) => (x > 0 ? '+' : '') + x.toFixed(1);
@@ -26,7 +32,7 @@
      game: slim game, standings: {teams, lg}, summary: slim summary|null,
      b2b: Set of team ids that played the day before, modelWeight: 0..1
      ------------------------------------------------------------------ */
-  Model.teamContext = function (game, standings, summary, b2b, modelWeight) {
+  Model.teamContext = function (game, standings, summary, b2b, modelWeight, recent) {
     const C = Model.CONST;
     const lg = standings && standings.lg ? standings.lg : 114;
     const factors = [];
@@ -67,7 +73,8 @@
       }
     });
 
-    // Injuries: recent "Out"/"Doubtful" team leaders move the line.
+    // Injuries. With recent box scores: every rotation player (12+ min in the last games) who is now
+    // Out/Doubtful moves the line by his scoring and minutes. Without box scores: team leaders only.
     const injNotes = { [game.home.id]: [], [game.away.id]: [] };
     const outIds = new Set();
     const gtd = [];
@@ -75,22 +82,51 @@
       [[H, 1], [A, -1]].forEach(([S, sign]) => {
         const list = summary.injuries[S.t.id] || [];
         const lead = summary.leaders[S.t.id] || {};
+        const rec = recent && recent[S.t.id];
+        const raw = [];
         list.forEach((inj) => {
           const st = (inj.status || '').toLowerCase();
           const isOut = st === 'out' || st.includes('doubt');
-          const recent = inj.date ? daysBetween(inj.date, game.date) <= C.RECENT_INJ_DAYS : true;
+          const recentInj = inj.date ? daysBetween(inj.date, game.date) <= C.RECENT_INJ_DAYS : true;
           const role = lead.pts && lead.pts.id === inj.id ? 'pts' : (lead.reb && lead.reb.id === inj.id) || (lead.ast && lead.ast.id === inj.id) ? 'other' : null;
-          let impact = 0;
+          const pl = rec && rec.players[inj.id];
+          let impact = 0, basis = null;
           if (isOut) outIds.add(inj.id);
-          if (isOut && recent && role) {
-            impact = role === 'pts' ? Math.min(4, 0.15 * lead.pts.value) : 1.2;
+          if (isOut) {
+            if (pl && pl.gp >= 1 && pl.min >= C.ROTATION_MIN) {
+              impact = Math.min(5, C.INJ_PTS_W * pl.pts * Math.min(1.25, pl.min / 32) + C.INJ_MIN_W * pl.min);
+              basis = `${pl.pts.toFixed(1)} pts, ${pl.min.toFixed(0)} min in ${pl.gp} of last ${rec.games}`;
+            } else if (!rec && recentInj && role) {
+              impact = role === 'pts' ? Math.min(4, 0.15 * lead.pts.value) : 1.2;
+              basis = 'team leader';
+            } else if (rec && role && recentInj && !(pl && pl.gp >= 1)) {
+              impact = role === 'pts' ? Math.min(3, 0.12 * lead.pts.value) : 0.8;   // missed recent games, part-priced
+              basis = 'team leader, already missed recent games';
+            }
             if (st.includes('doubt')) impact *= 0.75;
-            if (sign > 0) { homePts -= impact * 0.7; awayPts += impact * 0.3; } else { awayPts -= impact * 0.7; homePts += impact * 0.3; }
-            factors.push({ key: 'inj', label: 'Injury', detail: `${inj.name} (${S.t.abbr}) ${inj.status}`, impact: -sign * impact });
           }
           if (!isOut && (st.includes('day') || st.includes('quest') || inj.fantasy === 'GTD')) gtd.push(`${inj.name} (${S.t.abbr})`);
-          injNotes[S.t.id].push(Object.assign({}, inj, { applied: impact > 0, recent, role }));
+          raw.push({ inj, impact, basis, recentInj, role, pl });
         });
+        // Diminishing returns: depth absorbs some of each extra absence
+        raw.sort((x, y) => y.impact - x.impact);
+        const W = [1, 0.8, 0.65, 0.5, 0.4];
+        let teamImpact = 0;
+        raw.forEach((r, k) => {
+          const eff = r.impact * (W[k] !== undefined ? W[k] : 0.3);
+          r.eff = eff;
+          teamImpact += eff;
+        });
+        teamImpact = Math.min(C.INJ_TEAM_CAP, teamImpact);
+        if (teamImpact > 0) {
+          if (sign > 0) { homePts -= teamImpact * 0.7; awayPts += teamImpact * 0.3; } else { awayPts -= teamImpact * 0.7; homePts += teamImpact * 0.3; }
+          const names = raw.filter((r) => r.eff > 0.05).map((r) => r.inj.short || r.inj.name);
+          factors.push({ key: 'inj', label: `Injuries (${S.t.abbr})`,
+            detail: `${names.slice(0, 4).join(', ')}${names.length > 4 ? ` +${names.length - 4} more` : ''} out${rec ? ' · from recent box scores' : ''}`,
+            impact: -sign * teamImpact });
+        }
+        raw.forEach((r) => injNotes[S.t.id].push(Object.assign({}, r.inj, { applied: r.eff > 0.05, recent: r.recentInj, role: r.role,
+          impact: r.eff || 0, basis: r.basis, recentMin: r.pl ? r.pl.min : null, recentPts: r.pl ? r.pl.pts : null })));
       });
     }
 
@@ -136,7 +172,9 @@
       ourMargin, ourTotal, modelMargin, bpiHome,
       market, weight: w,
       final: { margin, total, homePts: hp, awayPts: ap, homeProb },
-      sdMargin: C.SD_MARGIN, sdTotal: C.SD_TOTAL
+      sdMargin: C.SD_MARGIN, sdTotal: C.SD_TOTAL, sdTeam: C.SD_TEAM,
+      teamPts: { home: (total + margin) / 2, away: (total - margin) / 2 },
+      ourTeamPts: { home: (ourTotal + modelMargin) / 2, away: (ourTotal - modelMargin) / 2 }
     };
   };
 
@@ -154,9 +192,28 @@
       const r = M.ouNormal(-bet.line, mu, ctx.sdMargin);       // covers if margin > -line
       return { win: r.over, loss: r.under, push: r.push };
     }
+    if (bet.market === 'teamtotal') {
+      const mu = bet.team === 'away' ? ctx.teamPts.away : ctx.teamPts.home;
+      const r = M.ouNormal(bet.line, mu, ctx.sdTeam);
+      return bet.side === 'over' ? { win: r.over, loss: r.under, push: r.push } : { win: r.under, loss: r.over, push: r.push };
+    }
     const r = M.ouNormal(bet.line, f.total, ctx.sdTotal);
     return bet.side === 'over' ? { win: r.over, loss: r.under, push: r.push } : { win: r.under, loss: r.over, push: r.push };
   };
+
+  // Team totals the market implies from its spread and total (books rarely differ by more than ~1 point)
+  Model.impliedTeamTotals = function (o) {
+    if (!o || o.spread.home === null || o.total.line === null) return null;
+    const m = -o.spread.home, t = o.total.line;
+    const out = { home: (t + m) / 2, away: (t - m) / 2, open: null };
+    if (o.spread.openHome !== null && o.total.open !== null) {
+      const mo = -o.spread.openHome, to = o.total.open;
+      out.open = { home: (to + mo) / 2, away: (to - mo) / 2 };
+    }
+    return out;
+  };
+  // Nearest half-point line (books post .5 lines on team totals)
+  Model.halfLine = (x) => Math.floor(x) + 0.5;
 
   Model.evalTeam = function (ctx, bet) {
     const probs = Model.teamProbs(ctx, bet);
